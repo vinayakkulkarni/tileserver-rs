@@ -193,12 +193,18 @@ impl StacSource {
         y: u32,
     ) -> Result<Option<TileData>> {
         let bbox = tile_to_wgs84_bbox(z, x, y);
+        // Query with a slightly padded bbox: provider footprints under-report
+        // the pixels their COGs actually hold at supercell edges, so an exact
+        // tile bbox drops a genuine contributor and leaves a horizontal band
+        // of void (see `SEARCH_BBOX_PAD_DEG`). Rendering below still uses the
+        // true `bbox`.
+        let search_bbox = pad_search_bbox(bbox);
         let assets = match discover_assets_by_bbox(
             &cfg.api_url,
             &cfg.collection,
             &cfg.asset_role,
             cfg.max_items,
-            bbox,
+            search_bbox,
         )
         .await
         {
@@ -219,6 +225,39 @@ impl StacSource {
 
         composite_mosaic(&assets, &cfg.template, z, x, y).await
     }
+}
+
+/// Padding applied to the tile bbox before the upstream `/search`, in degrees.
+///
+/// Provider item bboxes are DECLARED envelopes and under-report the pixels a
+/// COG actually contains at supercell boundaries. Measured on
+/// `io-10m-annual-lulc` at the 48°N UTM latitude-band boundary (2026-11-12):
+///
+///   - `33T-2024` declares its north edge at lat 47.98783, but its pixels
+///     reach 48.00009 (raw COG scan, colormap, nodata transparent);
+///   - `33U-2024` declares its south edge at 47.96096, but its pixels only
+///     start at 47.99980.
+///
+/// A tile spanning 47.9899..48.0046 therefore matches `33U` alone, because
+/// `33T`'s declared bbox stops 0.002° short of the tile edge and bbox
+/// intersection drops it. The strip 47.9899..48.000 that `33T` really covers
+/// renders transparent: a full-width horizontal band that WIDENS with zoom,
+/// since the same ~0.01° sliver maps to more pixels at every level.
+///
+/// Only the search bbox is padded — rendering still uses the true tile bbox,
+/// so this can pull in extra candidates but can never enlarge the rendered
+/// area (a contributor with no real pixels there stays transparent).
+const SEARCH_BBOX_PAD_DEG: f64 = 0.02;
+
+/// Expand a search bbox by [`SEARCH_BBOX_PAD_DEG`], clamped to valid WGS-84.
+#[must_use]
+fn pad_search_bbox(bbox: [f64; 4]) -> [f64; 4] {
+    [
+        (bbox[0] - SEARCH_BBOX_PAD_DEG).max(-180.0),
+        (bbox[1] - SEARCH_BBOX_PAD_DEG).max(-90.0),
+        (bbox[2] + SEARCH_BBOX_PAD_DEG).min(180.0),
+        (bbox[3] + SEARCH_BBOX_PAD_DEG).min(90.0),
+    ]
 }
 
 /// Discover COG assets from a STAC API catalog.
@@ -1696,6 +1735,75 @@ mod mock_api_tests {
         assert!(
             err.to_string().contains("'collection' is required"),
             "{err}"
+        );
+    }
+
+    // ---- search-bbox padding: under-reported provider footprints ----
+
+    #[test]
+    fn pad_bbox_expands_by_the_pad_on_every_side() {
+        let b = [11.9531, 47.9899, 12.3047, 48.2247];
+        let p = pad_search_bbox(b);
+        assert!((p[0] - (b[0] - SEARCH_BBOX_PAD_DEG)).abs() < 1e-12);
+        assert!((p[1] - (b[1] - SEARCH_BBOX_PAD_DEG)).abs() < 1e-12);
+        assert!((p[2] - (b[2] + SEARCH_BBOX_PAD_DEG)).abs() < 1e-12);
+        assert!((p[3] - (b[3] + SEARCH_BBOX_PAD_DEG)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn pad_bbox_clamps_to_valid_wgs84() {
+        // A tile at the antimeridian or pole must not produce an out-of-range
+        // bbox that the STAC API would reject.
+        let p = pad_search_bbox([-180.0, -90.0, 180.0, 90.0]);
+        assert_eq!(p, [-180.0, -90.0, 180.0, 90.0]);
+    }
+
+    #[test]
+    fn pad_bbox_never_shrinks_and_stays_ordered() {
+        // Padding may only widen the search: if it ever inverted west/east or
+        // south/north the API would return nothing and the tile would go blank.
+        let b = [0.0, 0.0, 0.001, 0.001];
+        let p = pad_search_bbox(b);
+        assert!(p[0] <= b[0] && p[1] <= b[1]);
+        assert!(p[2] >= b[2] && p[3] >= b[3]);
+        assert!(p[0] < p[2] && p[1] < p[3]);
+    }
+
+    #[tokio::test]
+    async fn dynamic_tile_searches_with_a_padded_bbox() {
+        // The regression: an exact-bbox search drops a contributor whose
+        // DECLARED footprint stops just short of the tile edge, leaving a
+        // full-width transparent band. Assert the request carries the padded
+        // bbox, not the raw tile bbox.
+        let (base, requests) = mock_api().await;
+        let source = StacSource::new(&config(&format!("{base}/one"), true))
+            .await
+            .unwrap();
+        requests.lock().unwrap().clear();
+
+        let _ = source.get_tile(10, 544, 352).await;
+
+        let sent = requests
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("the dynamic path issues a /search");
+        let bbox: Vec<f64> = sent["bbox"]
+            .as_array()
+            .expect("bbox present")
+            .iter()
+            .map(|v| v.as_f64().unwrap())
+            .collect();
+
+        let true_bbox = tile_to_wgs84_bbox(10, 544, 352);
+        assert!(
+            bbox[0] < true_bbox[0] && bbox[1] < true_bbox[1],
+            "search bbox must extend west and south of the tile: {bbox:?} vs {true_bbox:?}"
+        );
+        assert!(
+            bbox[2] > true_bbox[2] && bbox[3] > true_bbox[3],
+            "search bbox must extend east and north of the tile: {bbox:?} vs {true_bbox:?}"
         );
     }
 }
