@@ -192,6 +192,17 @@ impl StacSource {
         x: u32,
         y: u32,
     ) -> Result<Option<TileData>> {
+        // Honour the source's declared zoom window. Without this guard `minzoom`
+        // is TileJSON-advisory only on the dynamic path and a non-conforming
+        // client can drive a z0 request into a full continental fan-out the
+        // config never promised to serve.
+        //
+        // Placed before discovery so a rejected zoom issues no upstream
+        // `/search` at all.
+        if z < self.metadata.minzoom || z > self.metadata.maxzoom {
+            return Ok(None);
+        }
+
         let bbox = tile_to_wgs84_bbox(z, x, y);
         let assets = match discover_assets_by_bbox(
             &cfg.api_url,
@@ -1793,6 +1804,63 @@ mod mock_api_tests {
         assert!(
             err.to_string().contains("'collection' is required"),
             "{err}"
+        );
+    }
+
+    // ---- zoom window enforcement on the dynamic path ----
+
+    fn config_with_zoom(api: &str, minzoom: u8, maxzoom: u8) -> SourceConfig {
+        let mut cfg = config(api, true);
+        cfg.minzoom = Some(minzoom);
+        cfg.maxzoom = Some(maxzoom);
+        cfg
+    }
+
+    #[tokio::test]
+    async fn dynamic_tile_below_minzoom_returns_none_without_search() {
+        let (base, requests) = mock_api().await;
+        let source = StacSource::new(&config_with_zoom(&format!("{base}/one"), 3, 18))
+            .await
+            .unwrap();
+        // Construction runs the startup probe; only per-tile requests matter.
+        requests.lock().unwrap().clear();
+
+        assert!(source.get_tile(2, 1, 1).await.unwrap().is_none());
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "the zoom guard fires before discovery -- no /search may be sent"
+        );
+    }
+
+    #[tokio::test]
+    async fn dynamic_tile_above_maxzoom_returns_none_without_search() {
+        let (base, requests) = mock_api().await;
+        let source = StacSource::new(&config_with_zoom(&format!("{base}/one"), 0, 14))
+            .await
+            .unwrap();
+        requests.lock().unwrap().clear();
+
+        assert!(source.get_tile(15, 1, 1).await.unwrap().is_none());
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "no /search for a tile beyond maxzoom"
+        );
+    }
+
+    #[tokio::test]
+    async fn dynamic_tile_inside_the_zoom_window_still_searches() {
+        // The guard must not overshoot into never serving. A tile inside the
+        // declared window still reaches upstream.
+        let (base, requests) = mock_api().await;
+        let source = StacSource::new(&config_with_zoom(&format!("{base}/one"), 0, 18))
+            .await
+            .unwrap();
+        requests.lock().unwrap().clear();
+
+        let _ = source.get_tile(10, 163, 395).await;
+        assert!(
+            !requests.lock().unwrap().is_empty(),
+            "an in-window tile must still issue a /search"
         );
     }
 }
