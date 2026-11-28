@@ -20,6 +20,8 @@ pub mod pmtiles;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 #[cfg(feature = "stac")]
+pub mod search_cache;
+#[cfg(feature = "stac")]
 pub mod stac;
 pub mod tar;
 pub mod tile_layout;

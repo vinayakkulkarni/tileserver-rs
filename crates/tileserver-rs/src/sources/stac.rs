@@ -469,7 +469,73 @@ pub fn tile_to_wgs84_bbox(z: u8, x: u32, y: u32) -> [f64; 4] {
 /// # Errors
 ///
 /// Returns [`TileServerError::StacError`] on HTTP or JSON failure.
+/// Grid when rounding a tile bbox before using it as a coalescing key.
+///
+/// Adjacent tiles in one viewport map to slightly different WGS-84 bboxes; the
+/// STAC search is a bbox query, so near-identical boxes return the same items.
+/// Snapping to a coarse grid lets them share one upstream call. 0.05° is small
+/// relative to a z10 tile (~0.35° wide) yet coarse enough to merge a cluster,
+/// and it far exceeds the sub-metre differences between neighbouring tiles.
+const STAC_BBOX_KEY_GRID: f64 = 0.05;
+
+/// Build the coalescing key for a bbox search.
+///
+/// Includes every parameter that affects the upstream result (api, collection,
+/// asset role, and the page size) plus the grid-snapped bbox, so two calls
+/// share a key only when the search is genuinely identical.
+#[must_use]
+fn search_cache_key(
+    api_url: &str,
+    collection: &str,
+    asset_role: &str,
+    max_items: usize,
+    bbox: [f64; 4],
+) -> String {
+    let snap = |v: f64| (v / STAC_BBOX_KEY_GRID).round() * STAC_BBOX_KEY_GRID;
+    format!(
+        "{api_url}|{collection}|{asset_role}|{max_items}|{},{},{},{}",
+        snap(bbox[0]),
+        snap(bbox[1]),
+        snap(bbox[2]),
+        snap(bbox[3]),
+    )
+}
+
+/// Discover COG assets for a bbox, coalescing identical searches.
+///
+/// This is the entry point used by the dynamic per-tile path. It routes the
+/// underlying [`search_assets_by_bbox`] through the process-global
+/// [`search_cache`], collapsing a viewport's burst of same-area searches into a
+/// single upstream request (see that module for why).
+///
+/// # Errors
+///
+/// Propagates [`TileServerError::StacError`] from the upstream search.
 pub async fn discover_assets_by_bbox(
+    api_url: &str,
+    collection: &str,
+    asset_role: &str,
+    max_items: usize,
+    bbox: [f64; 4],
+) -> Result<Vec<StacAsset>> {
+    let key = search_cache_key(api_url, collection, asset_role, max_items, bbox);
+    super::search_cache::global()
+        .get_or_search(key, || {
+            search_assets_by_bbox(api_url, collection, asset_role, max_items, bbox)
+        })
+        .await
+}
+
+/// Run the bbox search against the upstream API (uncoalesced).
+///
+/// Callers should go through [`discover_assets_by_bbox`] so concurrent
+/// identical searches are coalesced.
+///
+/// # Errors
+///
+/// Returns [`TileServerError::StacError`] if the HTTP request fails, the
+/// response status is non-2xx, or the response JSON is malformed.
+async fn search_assets_by_bbox(
     api_url: &str,
     collection: &str,
     asset_role: &str,
