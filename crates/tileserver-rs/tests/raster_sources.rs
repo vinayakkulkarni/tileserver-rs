@@ -492,6 +492,7 @@ mod error_handling {
             dynamic: false,
             max_items: 500,
             stac_bbox: None,
+            datetime: None,
             pixel_selection: tileserver_rs::config::PixelSelectionMethod::First,
             tile_path_template: None,
             tms: false,

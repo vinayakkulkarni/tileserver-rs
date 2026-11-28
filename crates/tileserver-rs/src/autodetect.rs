@@ -160,6 +160,7 @@ fn auto_source_config(id: String, source_type: SourceType, path: &Path) -> Sourc
         dynamic: false,
         max_items: 100,
         stac_bbox: None,
+        datetime: None,
         pixel_selection: crate::config::PixelSelectionMethod::First,
         tile_path_template: None,
         tms: false,
