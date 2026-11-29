@@ -69,6 +69,8 @@ struct DynamicConfig {
     asset_role: String,
     /// Upper bound on items inspected per tile.
     max_items: usize,
+    /// Hard cap on assets opened and rendered per tile (0 = unlimited).
+    mosaic_max_assets: usize,
     /// Base SourceConfig cloned into each ad-hoc [`CogSource`].
     template: SourceConfig,
 }
@@ -113,6 +115,7 @@ impl StacSource {
                 collection: collection.to_string(),
                 asset_role: asset_role.to_string(),
                 max_items,
+                mosaic_max_assets: config.mosaic_max_assets,
                 template: config.clone(),
             })
         } else {
@@ -211,6 +214,28 @@ impl StacSource {
 
         if assets.is_empty() {
             return Ok(None);
+        }
+
+        // Bound how many assets this tile opens and renders at once. Any
+        // positive value below the fan-out keeps live COG handles (and the
+        // one-shot fallbacks past the byte budget) from scaling with the
+        // match count; `0` disables the cap. See
+        // [`SourceConfig::mosaic_max_assets`].
+        if cfg.mosaic_max_assets > 0 && assets.len() > cfg.mosaic_max_assets {
+            let capped = rank_assets_for_tile(&assets, bbox, cfg.mosaic_max_assets);
+            tracing::debug!(
+                z,
+                x,
+                y,
+                candidates = assets.len(),
+                kept = capped.len(),
+                cap = cfg.mosaic_max_assets,
+                "mosaic fan-out capped"
+            );
+            if capped.len() == 1 {
+                return render_single_asset(&capped[0], &cfg.template, z, x, y).await;
+            }
+            return composite_mosaic(&capped, &cfg.template, z, x, y).await;
         }
 
         if assets.len() == 1 {
@@ -428,6 +453,66 @@ pub fn compute_merged_bounds(assets: &[StacAsset]) -> Option<[f64; 4]> {
     Some(merged)
 }
 
+/// Select up to `max` assets for a tile, most-relevant-first.
+///
+/// Used by the mosaic fan-out cap to keep a low-zoom tile's live COG handles
+/// bounded (see [`SourceConfig::mosaic_max_assets`]). Ranking is deliberately
+/// simple and local -- no extra network calls:
+///
+/// 1. Drop assets whose footprint does not intersect the tile at all (a STAC
+///    bbox search can return an item whose *declared* bbox only grazes the
+///    tile).
+/// 2. Sort by the area of the asset's intersection with the tile, descending:
+///    the contributors that cover most of the tile win, so the composite is
+///    as complete as it can be within the cap.
+/// 3. Break ties by the input order (which already reflects the collection's
+///    own ranking / pixel-selection priority), so a deterministic choice is
+///    made and the highest-priority contributor is preferred.
+///
+/// If no asset intersects (which should not happen for a bbox-matched result
+/// set), fall back to the first `max` assets in input order so a tile is never
+/// rendered empty purely because of this filter.
+#[must_use]
+fn rank_assets_for_tile(assets: &[StacAsset], tile_bbox: [f64; 4], max: usize) -> Vec<StacAsset> {
+    let mut scored: Vec<(f64, usize, &StacAsset)> = assets
+        .iter()
+        .enumerate()
+        .map(|(i, a)| (bbox_intersection_area(a.bbox, tile_bbox), i, a))
+        .filter(|(area, _, _)| *area > 0.0)
+        .collect();
+
+    if scored.is_empty() {
+        return assets.iter().take(max).cloned().collect();
+    }
+
+    // Sort by area desc, then by original index asc (stable priority order).
+    scored.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.1.cmp(&b.1))
+    });
+
+    scored
+        .into_iter()
+        .take(max)
+        .map(|(_, _, a)| a.clone())
+        .collect()
+}
+
+/// Area of the intersection of two WGS-84 bboxes, in square degrees.
+///
+/// Returns `0.0` for disjoint (or merely touching) boxes, so callers can use
+/// `> 0.0` as an overlap test.
+fn bbox_intersection_area(a: [f64; 4], b: [f64; 4]) -> f64 {
+    let west = a[0].max(b[0]);
+    let south = a[1].max(b[1]);
+    let east = a[2].min(b[2]);
+    let north = a[3].min(b[3]);
+    let w = (east - west).max(0.0);
+    let h = (north - south).max(0.0);
+    w * h
+}
+
 /// Returns `true` if the MIME type indicates a COG or GeoTIFF file.
 #[must_use]
 pub fn is_cog_mime_type(mime: &str) -> bool {
@@ -537,6 +622,7 @@ fn asset_cog_config(template: &SourceConfig, href: &str) -> SourceConfig {
         dynamic: false,
         max_items: template.max_items,
         stac_bbox: template.stac_bbox,
+        mosaic_max_assets: template.mosaic_max_assets,
         pixel_selection: template.pixel_selection,
         tile_path_template: None,
         tms: false,
@@ -1489,6 +1575,109 @@ mod tests {
         assert!((bbox[0] - (-180.0)).abs() < 0.01);
         assert!((bbox[2] - (-90.0)).abs() < 0.01);
         assert!(bbox[3] > 0.0);
+    }
+
+    // ---- mosaic fan-out cap ----
+
+    fn asset(id: &str, bbox: [f64; 4]) -> StacAsset {
+        StacAsset {
+            id: id.to_string(),
+            href: "https://cdn.example/a.tif".to_string(),
+            bbox,
+            title: id.to_string(),
+            datetime: None,
+            cloud_cover: None,
+        }
+    }
+
+    #[test]
+    fn bbox_intersection_area_counts_only_the_overlap() {
+        // Quarter-overlapping boxes: a 2x2 deg box and a 2x2 deg tile shifted
+        // so they share a 1x1 corner.
+        let a = [0.0, 0.0, 2.0, 2.0];
+        let b = [1.0, 1.0, 3.0, 3.0];
+        assert!((bbox_intersection_area(a, b) - 1.0).abs() < 1e-12);
+        // Symmetric: order of arguments must not matter.
+        assert!((bbox_intersection_area(b, a) - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn bbox_intersection_area_is_zero_for_disjoint_and_touching() {
+        let a = [0.0, 0.0, 1.0, 1.0];
+        // Fully disjoint.
+        assert_eq!(bbox_intersection_area(a, [5.0, 5.0, 6.0, 6.0]), 0.0);
+        // Sharing only an edge (east == west) is touching, not overlapping:
+        // zero area, so `> 0.0` correctly rejects it.
+        assert_eq!(bbox_intersection_area(a, [1.0, 0.0, 2.0, 1.0]), 0.0);
+    }
+
+    #[test]
+    fn rank_keeps_the_largest_overlaps_within_the_cap() {
+        let tile = [0.0, 0.0, 10.0, 10.0];
+        let assets = vec![
+            asset("sliver", [0.0, 0.0, 1.0, 1.0]), // area 1
+            asset("half", [0.0, 0.0, 5.0, 10.0]),  // area 50
+            asset("full", [0.0, 0.0, 10.0, 10.0]), // area 100
+            asset("tenth", [0.0, 0.0, 2.0, 5.0]),  // area 10
+        ];
+        let kept = rank_assets_for_tile(&assets, tile, 2);
+        assert_eq!(kept.len(), 2);
+        // Best coverage first, so the composite is as complete as the cap allows.
+        assert_eq!(kept[0].id, "full");
+        assert_eq!(kept[1].id, "half");
+    }
+
+    #[test]
+    fn rank_drops_assets_that_do_not_intersect_the_tile() {
+        // A bbox search can return an item whose DECLARED footprint only
+        // grazes the tile. Such an asset contributes nothing and must not
+        // consume a cap slot.
+        let tile = [0.0, 0.0, 1.0, 1.0];
+        let assets = vec![
+            asset("outside", [5.0, 5.0, 6.0, 6.0]),
+            asset("inside", [0.0, 0.0, 1.0, 1.0]),
+        ];
+        let kept = rank_assets_for_tile(&assets, tile, 8);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].id, "inside");
+    }
+
+    #[test]
+    fn rank_breaks_ties_by_input_order() {
+        // Identical overlap: the collection's own ranking (input order) must
+        // decide, so the choice is deterministic across requests.
+        let tile = [0.0, 0.0, 1.0, 1.0];
+        let assets = vec![
+            asset("first", [0.0, 0.0, 1.0, 1.0]),
+            asset("second", [0.0, 0.0, 1.0, 1.0]),
+        ];
+        let kept = rank_assets_for_tile(&assets, tile, 1);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].id, "first");
+    }
+
+    #[test]
+    fn rank_falls_back_to_input_order_when_nothing_intersects() {
+        // Defensive: a bbox-matched set that somehow does not overlap must
+        // still render something rather than come back empty.
+        let tile = [0.0, 0.0, 1.0, 1.0];
+        let assets = vec![
+            asset("a", [5.0, 5.0, 6.0, 6.0]),
+            asset("b", [7.0, 7.0, 8.0, 8.0]),
+        ];
+        let kept = rank_assets_for_tile(&assets, tile, 1);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].id, "a");
+    }
+
+    #[test]
+    fn rank_is_a_no_op_when_the_cap_exceeds_the_fan_out() {
+        let tile = [0.0, 0.0, 10.0, 10.0];
+        let assets = vec![
+            asset("a", [0.0, 0.0, 5.0, 5.0]),
+            asset("b", [0.0, 0.0, 5.0, 5.0]),
+        ];
+        assert_eq!(rank_assets_for_tile(&assets, tile, 8).len(), 2);
     }
 }
 
