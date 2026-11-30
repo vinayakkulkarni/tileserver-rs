@@ -1967,6 +1967,11 @@ mod tests {
         assert!(!c.minimal_recompression);
     }
 
+    // `type = "stac"` only parses when the `stac` feature is enabled
+    // (`SourceType::Stac` is behind `#[cfg(feature = "stac")]`). Without this
+    // gate the test panics under the coverage matrix, which builds each group
+    // with `--no-default-features`.
+    #[cfg(feature = "stac")]
     #[test]
     fn mosaic_max_assets_defaults_to_eight_and_is_overridable() {
         // Default: bounded fan-out, so a low-zoom tile does not open dozens of
