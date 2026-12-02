@@ -679,15 +679,35 @@ fn composite_rendered(
     mut method: Box<dyn crate::raster::mosaic::MosaicMethod>,
     rendered: Vec<(String, bytes::Bytes)>,
 ) -> Result<Option<Vec<u8>>> {
+    // Pass 1: decode every layer, preserving priority order.
+    //
+    // Decoding up front (instead of streaming one asset at a time into the
+    // method) is what makes the edge repair composite-aware: the union of all
+    // assets' validity must be known before any asset's edge is grown. Cost is
+    // bounded by `mosaic_max_assets` and a 256x256 RGBA f32 layer is ~1 MiB, so
+    // the worst case here is tens of MiB — well inside the render budget.
+    let mut layers: Vec<(String, crate::raster::RasterImage)> = Vec::with_capacity(rendered.len());
     for (asset_id, data) in rendered {
-        let mut raster = match crate::raster::decode::from_bytes(&data) {
-            Ok(r) => r,
+        match crate::raster::decode::from_bytes(&data) {
+            Ok(raster) => layers.push((asset_id, raster)),
             Err(e) => {
                 tracing::warn!(asset_id = %asset_id, error = %e, "mosaic: failed to decode");
-                continue;
             }
-        };
-        // Sub-pixel edge repair, per asset, BEFORE compositing.
+        }
+    }
+    let Some((_, first)) = layers.first() else {
+        return Ok(None);
+    };
+    let (height, width) = (first.height(), first.width());
+    let covered = {
+        let refs: Vec<&crate::raster::RasterImage> = layers.iter().map(|(_, r)| r).collect();
+        crate::raster::mosaic::union_opaque_mask(&refs, height, width)
+    };
+
+    // Pass 2: repair and composite in priority order.
+    for (asset_id, mut raster) in layers {
+        // Sub-pixel edge repair, per asset, before compositing — restricted to
+        // ground that NO asset covers.
         //
         // A rotated-grid COG (e.g. a UTM supercell) marks the fractional-pixel
         // coverage at its footprint edge as nodata. Two neighbours meeting at a
@@ -698,7 +718,16 @@ fn composite_rendered(
         // cover, closing the slot at its source. Measured 2026-11-27: the slot's
         // ground width shrinks 16x with zoom while its pixel width stays ~3 px,
         // which is why this is a pixel-domain repair and not a data gap.
-        let repaired = crate::raster::mosaic::dilate_masked_edges(&mut raster);
+        //
+        // `covered` is the composite-aware guard: a pixel any asset really
+        // covers is skipped, so a copied edge value can never replace another
+        // neighbour's real data (which under `first` it would otherwise beat).
+        // NOTE: this fixes the overlap-zone case only. Real nodata *inside* one
+        // asset — cloud holes, coastlines — still erodes by one pixel, because
+        // a 1-px seam slot and a 1-px interior void are indistinguishable from
+        // the mask alone. See `raster::mosaic::edge` for why that is not
+        // reachable from here.
+        let repaired = crate::raster::mosaic::dilate_masked_edges(&mut raster, &covered);
         if repaired > 0 {
             tracing::debug!(asset_id = %asset_id, pixels = repaired, "mosaic: dilated masked edge");
         }
@@ -773,6 +802,102 @@ mod tests {
         let img = image::load_from_memory(&png).unwrap().to_rgba8();
         assert_eq!(img.dimensions(), (2, 2));
         assert_eq!(img.get_pixel(0, 0).0, [10, 20, 30, 255]);
+    }
+
+    /// Build a PNG from a per-pixel opacity map: `#` is opaque in `rgb`,
+    /// `.` is fully transparent (alpha 0, which decodes to a masked pixel).
+    fn png_from_rows(rows: &[&str], rgb: [u8; 3]) -> bytes::Bytes {
+        let h = rows.len() as u32;
+        let w = rows[0].len() as u32;
+        let mut img = image::RgbaImage::new(w, h);
+        for (y, row) in rows.iter().enumerate() {
+            for (x, ch) in row.chars().enumerate() {
+                let px = if ch == '#' {
+                    image::Rgba([rgb[0], rgb[1], rgb[2], 255])
+                } else {
+                    image::Rgba([0, 0, 0, 0])
+                };
+                img.put_pixel(x as u32, y as u32, px);
+            }
+        }
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+        bytes::Bytes::from(out.into_inner())
+    }
+
+    /// The review's first behaviour point, end to end: under `first`, asset A's
+    /// *copied* edge pixel must never beat asset B's *real* pixel.
+    ///
+    /// A is highest priority and covers columns 0..=1; B covers 2..=3. The
+    /// union is fully opaque, so **no** dilation may happen, and column 2 must
+    /// stay green (B's real data) rather than become red (A's dilated copy).
+    ///
+    /// Without the composite-aware guard this test fails: A's masked column 2
+    /// has an opaque inward neighbour at column 1, so A would dilate into it,
+    /// go opaque there, and `first` would punch red over B's real pixel.
+    #[test]
+    fn composite_rendered_first_keeps_neighbours_real_pixel_in_overlap() {
+        let method = crate::raster::mosaic::build(crate::config::PixelSelectionMethod::First);
+        let rendered = vec![
+            (
+                "a".to_string(),
+                png_from_rows(&["##..", "##.."], [255, 0, 0]),
+            ),
+            (
+                "b".to_string(),
+                png_from_rows(&["..##", "..##"], [0, 255, 0]),
+            ),
+        ];
+        let png = composite_rendered(method, rendered)
+            .unwrap()
+            .expect("composite produced a tile");
+        let img = image::load_from_memory(&png).unwrap().to_rgba8();
+
+        let px = |x: u32| img.get_pixel(x, 0).0;
+        assert_eq!(
+            px(0),
+            [255, 0, 0, 255],
+            "A wins the ground it really covers"
+        );
+        assert_eq!(px(1), [255, 0, 0, 255]);
+        // Column 2 is A's masked edge AND B's real ground: the one place a
+        // naive dilation of A would punch red over green.
+        assert_eq!(
+            px(2),
+            [0, 255, 0, 255],
+            "B's REAL pixel must survive; a dilated copy from A must not replace it"
+        );
+        assert_eq!(px(3), [0, 255, 0, 255]);
+        assert!(
+            img.pixels().all(|p| p.0[3] != 0),
+            "the two assets together cover every column"
+        );
+    }
+
+    /// The seam repair still works: where NO asset covers a 1-px slot, each
+    /// neighbour may grow into it and the composite comes out fully opaque.
+    /// (The slot is 2 px before dilation; a 1-px close alone would not seal it.)
+    #[test]
+    fn composite_rendered_still_closes_a_seam_no_asset_covers() {
+        let method = crate::raster::mosaic::build(crate::config::PixelSelectionMethod::First);
+        let rendered = vec![
+            (
+                "left".to_string(),
+                png_from_rows(&["###.....", "###....."], [255, 0, 0]),
+            ),
+            (
+                "right".to_string(),
+                png_from_rows(&[".....###", ".....###"], [0, 255, 0]),
+            ),
+        ];
+        let png = composite_rendered(method, rendered)
+            .unwrap()
+            .expect("composite produced a tile");
+        let img = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert!(
+            img.pixels().all(|p| p.0[3] == 255),
+            "the uncovered 2 px slot is closed by one pixel of growth from each side"
+        );
     }
 
     #[test]

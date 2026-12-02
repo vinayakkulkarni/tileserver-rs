@@ -36,6 +36,30 @@
 //! Both copy an existing neighbour's value verbatim, so a categorical class id
 //! is never blended into a non-existent id (unlike bilinear, which would invent
 //! intermediate values between two classes).
+//!
+//! # Dilation is composite-aware — which fixes exactly ONE of the two cases
+//!
+//! Dilating every masked edge unconditionally changes real data in two ways,
+//! and the maintainer identified both on review:
+//!
+//! 1. **Overlap zones.** Under `pixel_selection = "first"`, asset A's copied
+//!    edge pixel could win over asset B's *real* pixel at the same place.
+//! 2. **Real nodata inside one asset.** Cloud holes, coastlines and real data
+//!    edges shrink by one pixel.
+//!
+//! [`dilate_masked_edges`] now takes the union opacity of every asset in the
+//! mosaic and fills a pixel only where *no* asset has real data. Case 1 is
+//! therefore impossible by construction: a pixel covered by any layer is never
+//! invented into, so a copied value can never replace real data.
+//!
+//! Case 2 is **not** fixed, and cannot be fixed from the mask alone. A 1-px
+//! inter-asset seam slot and a 1-px interior nodata streak present the same
+//! three booleans; the difference is provenance — GDAL warp footprint mask
+//! versus value-based nodata — and a decoded [`RasterImage`] no longer carries
+//! it. For a full-coverage supercell product (the IO LULC demo: even ocean is
+//! class 1, i.e. real data) this is near-hypothetical. For a source with
+//! genuine interior voids the 1-px erosion stands; such a source should rely
+//! on [`close_holes_1px`] alone, which cannot grow anything.
 
 use crate::raster::RasterImage;
 
@@ -49,12 +73,44 @@ fn snapshot_opaque(mask: ndarray::ArrayView2<'_, bool>) -> Vec<bool> {
     mask.iter().map(|m| !m).collect()
 }
 
+/// OR every layer's validity mask into one "some asset has real data here".
+///
+/// This is the composite-aware input to [`dilate_masked_edges`]: a pixel that
+/// any layer covers is off-limits to per-asset edge growth. Layers whose mask
+/// does not match `(height, width)` contribute nothing, so a shape mismatch
+/// degrades to "uncovered" instead of panicking inside a tile render.
+#[cfg_attr(not(feature = "stac"), allow(dead_code))]
+pub(crate) fn union_opaque_mask(
+    layers: &[&RasterImage],
+    height: usize,
+    width: usize,
+) -> ndarray::Array2<bool> {
+    let mut union = ndarray::Array2::<bool>::from_elem((height, width), false);
+    for layer in layers {
+        let mask = layer.mask();
+        if mask.dim() != (height, width) {
+            continue;
+        }
+        for (covered, &masked) in union.iter_mut().zip(mask.iter()) {
+            if !masked {
+                *covered = true;
+            }
+        }
+    }
+    union
+}
+
 /// Restore one pixel of masked footprint edge from an opaque 4-neighbour.
 ///
 /// For every pixel that was masked on entry, if any of its four orthogonal
 /// neighbours was opaque on entry, copy that neighbour's band values in and
 /// clear the mask. Neighbour lookup uses a snapshot of the *original* mask so
 /// the dilation is exactly one pixel deep and does not cascade inward.
+///
+/// `covered` is the union opacity of *every* asset in the mosaic (see
+/// [`union_opaque_mask`]). A pixel that any asset covers is skipped, so this
+/// pass only ever fills ground that is otherwise empty — it can never paint a
+/// copied value over another neighbour's real pixel.
 ///
 /// Returns the number of pixels repaired (useful for tests and tracing).
 ///
@@ -64,17 +120,27 @@ fn snapshot_opaque(mask: ndarray::ArrayView2<'_, bool>) -> Vec<bool> {
 /// source: a lone COG that ends at a real coastline has no neighbour to meet,
 /// so extending it would only add a halo with no seam to close.
 #[cfg_attr(not(feature = "stac"), allow(dead_code))]
-pub(crate) fn dilate_masked_edges(img: &mut RasterImage) -> usize {
+pub(crate) fn dilate_masked_edges(img: &mut RasterImage, covered: &ndarray::Array2<bool>) -> usize {
     let (bands, height, width) = img.data().dim();
     let (mut data, mut mask) = img.views_mut();
 
     // Snapshot opacity so dilation cannot cascade more than one pixel.
     let was_opaque = snapshot_opaque(mask.view());
 
+    // A wrong-shaped `covered` is a caller bug; treat it as "nothing covered"
+    // rather than indexing out of bounds inside a tile render.
+    let covered = (covered.dim() == (height, width)).then_some(covered);
+
     let mut repaired = 0usize;
     for y in 0..height {
         for x in 0..width {
             if was_opaque[y * width + x] {
+                continue;
+            }
+            // Composite-aware guard: another asset already has real data here,
+            // so an invented pixel would only compete with it (and under
+            // `first`, beat it). Never touch covered ground.
+            if covered.is_some_and(|c| c[[y, x]]) {
                 continue;
             }
             // Prefer a vertical source, then horizontal: seam slivers run
@@ -174,6 +240,13 @@ mod tests {
         RasterImage::new(data, mask, None)
     }
 
+    /// The "no other asset covers anything" mask: dilation with this behaves
+    /// exactly like the old unconditional pass. Takes dimensions rather than
+    /// `&RasterImage` so the call site can hold the `&mut` borrow.
+    fn uncovered(height: usize, width: usize) -> Array2<bool> {
+        Array2::<bool>::from_elem((height, width), false)
+    }
+
     fn mask_row(img: &RasterImage, y: usize) -> String {
         (0..img.width())
             .map(|x| if img.mask()[[y, x]] { '.' } else { '#' })
@@ -184,7 +257,7 @@ mod tests {
     fn dilate_fills_one_pixel_into_masked_side() {
         // Two opaque columns then a masked run: dilation extends by exactly 1.
         let mut img = from_opacity(&["##......"]);
-        let n = dilate_masked_edges(&mut img);
+        let n = dilate_masked_edges(&mut img, &uncovered(1, 8));
         assert_eq!(n, 1, "only the pixel adjacent to opaque is filled");
         assert_eq!(mask_row(&img, 0), "###.....");
         // The copied value comes from the inward neighbour (index 1).
@@ -195,7 +268,7 @@ mod tests {
     fn dilate_does_not_cascade() {
         // A lone opaque pixel must grow by 1 in each direction, not flood.
         let mut img = from_opacity(&["...", ".#.", "..."]);
-        let n = dilate_masked_edges(&mut img);
+        let n = dilate_masked_edges(&mut img, &uncovered(3, 3));
         assert_eq!(n, 4, "four orthogonal neighbours, one pixel deep");
         assert_eq!(mask_row(&img, 0), ".#.");
         assert_eq!(mask_row(&img, 1), "###");
@@ -205,7 +278,7 @@ mod tests {
     #[test]
     fn dilate_leaves_fully_opaque_untouched() {
         let mut img = from_opacity(&["###", "###"]);
-        assert_eq!(dilate_masked_edges(&mut img), 0);
+        assert_eq!(dilate_masked_edges(&mut img, &uncovered(2, 3)), 0);
         assert_eq!(mask_row(&img, 0), "###");
     }
 
@@ -213,10 +286,60 @@ mod tests {
     fn dilate_leaves_fully_masked_untouched() {
         let mut img = from_opacity(&["...", "..."]);
         assert_eq!(
-            dilate_masked_edges(&mut img),
+            dilate_masked_edges(&mut img, &uncovered(2, 3)),
             0,
             "no opaque seed to dilate from"
         );
+    }
+
+    #[test]
+    fn dilate_skips_pixels_covered_by_another_asset() {
+        // The overlap-zone case from review: asset A has a masked edge at
+        // column 3, but asset B has REAL data there. A must not invent a pixel
+        // into B's ground — under `first` that copied value would win.
+        let mut a = from_opacity(&["####...."]);
+        let b = from_opacity(&["...#####"]);
+
+        // Union of A and B: columns 0..3 from A, 3..8 from B -> all covered.
+        let covered = union_opaque_mask(&[&a, &b], 1, 8);
+        assert_eq!(
+            covered.iter().filter(|c| **c).count(),
+            8,
+            "B really covers the slot column"
+        );
+
+        let n = dilate_masked_edges(&mut a, &covered);
+        assert_eq!(n, 0, "no pixel may be invented where B has real data");
+        assert_eq!(mask_row(&a, 0), "####....", "asset A unchanged");
+    }
+
+    #[test]
+    fn dilate_still_fills_where_no_asset_covers() {
+        // The inverse: the same masked edge, but nothing else covers it. The
+        // seam repair must still happen, or the fix would have removed it.
+        let mut a = from_opacity(&["####...."]);
+        let covered = union_opaque_mask(&[&a], 1, 8);
+        let n = dilate_masked_edges(&mut a, &covered);
+        assert_eq!(n, 1);
+        assert_eq!(mask_row(&a, 0), "#####...");
+    }
+
+    #[test]
+    fn union_opaque_mask_ors_layers_and_ignores_shape_mismatch() {
+        let a = from_opacity(&["##.."]);
+        let b = from_opacity(&["..#."]);
+        let covered = union_opaque_mask(&[&a, &b], 1, 4);
+        assert!(covered[[0, 0]] && covered[[0, 1]] && covered[[0, 2]]);
+        assert!(!covered[[0, 3]], "nobody covers column 3");
+
+        // A differently-sized layer contributes nothing rather than panicking.
+        let odd = from_opacity(&["###"]);
+        let covered = union_opaque_mask(&[&odd, &a], 1, 4);
+        assert_eq!(mask_covered(&covered), "##..");
+    }
+
+    fn mask_covered(covered: &Array2<bool>) -> String {
+        covered.iter().map(|c| if *c { '#' } else { '.' }).collect()
     }
 
     #[test]
@@ -256,13 +379,21 @@ mod tests {
 
     #[test]
     fn close_on_the_measured_seam_shape() {
-        // Reproduces the real defect: two assets each ending mid-column with
-        // opposite sub-pixel phase leave a 1-px slot that close() seals.
-        // After per-asset dilation the slot is exactly one column wide.
+        // The real defect: two assets each ending mid-column with opposite
+        // sub-pixel phase, leaving a slot that NEITHER covers. Column 4 is
+        // masked in both, so it is genuinely uncovered and either asset may
+        // grow into it — that is what makes the seam repair legal here.
         let mut left = from_opacity(&["####....", "####...."]);
-        let mut right = from_opacity(&["....####", "....####"]);
-        dilate_masked_edges(&mut left);
-        dilate_masked_edges(&mut right);
+        let mut right = from_opacity(&[".....###", ".....###"]);
+
+        let left_covered = union_opaque_mask(&[&right], 2, 8);
+        let right_covered = union_opaque_mask(&[&left], 2, 8);
+        assert!(!left_covered[[0, 4]] && !right_covered[[0, 4]]);
+
+        let n_left = dilate_masked_edges(&mut left, &left_covered);
+        let n_right = dilate_masked_edges(&mut right, &right_covered);
+        assert_eq!(n_left, 2, "left grows one pixel into the slot, per row");
+        assert_eq!(n_right, 2, "right grows into the same slot, per row");
         // Union: left now covers 0..5, right covers 3..8 -> already opaque
         // everywhere via the mosaic; assert the union has no hole.
         let mut union = left;
