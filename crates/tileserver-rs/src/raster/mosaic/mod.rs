@@ -33,7 +33,8 @@
 mod edge;
 mod methods;
 
-pub use edge::{close_holes_1px, dilate_masked_edges};
+#[cfg_attr(not(feature = "stac"), allow(unused_imports))]
+pub(crate) use edge::{close_holes_1px, dilate_masked_edges};
 pub use methods::{
     CountMethod, FirstMethod, HighestMethod, LowestCloudCoverMethod, LowestMethod, MeanMethod,
     MedianMethod, MosaicMethod, StdevMethod, build,

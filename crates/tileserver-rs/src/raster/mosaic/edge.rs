@@ -39,6 +39,16 @@
 
 use crate::raster::RasterImage;
 
+/// Snapshot which pixels were opaque on entry.
+///
+/// Both repair passes consult this snapshot instead of the live mask, so a
+/// pixel filled by the pass cannot act as a neighbour and cascade the fill
+/// further inward than one pixel.
+#[cfg_attr(not(feature = "stac"), allow(dead_code))]
+fn snapshot_opaque(mask: ndarray::ArrayView2<'_, bool>) -> Vec<bool> {
+    mask.iter().map(|m| !m).collect()
+}
+
 /// Restore one pixel of masked footprint edge from an opaque 4-neighbour.
 ///
 /// For every pixel that was masked on entry, if any of its four orthogonal
@@ -53,17 +63,13 @@ use crate::raster::RasterImage;
 /// Applied per asset inside the STAC mosaic path only, never to a single-COG
 /// source: a lone COG that ends at a real coastline has no neighbour to meet,
 /// so extending it would only add a halo with no seam to close.
-pub fn dilate_masked_edges(img: &mut RasterImage) -> usize {
+#[cfg_attr(not(feature = "stac"), allow(dead_code))]
+pub(crate) fn dilate_masked_edges(img: &mut RasterImage) -> usize {
     let (bands, height, width) = img.data().dim();
     let (mut data, mut mask) = img.views_mut();
 
     // Snapshot opacity so dilation cannot cascade more than one pixel.
-    let mut was_opaque = vec![false; height * width];
-    for y in 0..height {
-        for x in 0..width {
-            was_opaque[y * width + x] = !mask[[y, x]];
-        }
-    }
+    let was_opaque = snapshot_opaque(mask.view());
 
     let mut repaired = 0usize;
     for y in 0..height {
@@ -107,16 +113,12 @@ pub fn dilate_masked_edges(img: &mut RasterImage) -> usize {
 /// existing class id, never an interpolated one.
 ///
 /// Returns the number of pixels filled.
-pub fn close_holes_1px(img: &mut RasterImage) -> usize {
+#[cfg_attr(not(feature = "stac"), allow(dead_code))]
+pub(crate) fn close_holes_1px(img: &mut RasterImage) -> usize {
     let (bands, height, width) = img.data().dim();
     let (mut data, mut mask) = img.views_mut();
 
-    let mut was_opaque = vec![false; height * width];
-    for y in 0..height {
-        for x in 0..width {
-            was_opaque[y * width + x] = !mask[[y, x]];
-        }
-    }
+    let was_opaque = snapshot_opaque(mask.view());
 
     let mut filled = 0usize;
     for y in 0..height {
