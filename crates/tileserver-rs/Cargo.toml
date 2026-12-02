@@ -65,7 +65,6 @@ scalar_api_reference = { workspace = true }
 opentelemetry    = { workspace = true }
 opentelemetry_sdk = { workspace = true }
 opentelemetry-otlp = { workspace = true }
-opentelemetry-semantic-conventions = { workspace = true }
 tracing-opentelemetry = { workspace = true }
 opentelemetry-prometheus = { workspace = true }
 prometheus = { workspace = true }
@@ -86,7 +85,6 @@ tokio-postgres   = { workspace = true, optional = true }
 postgres-types   = { workspace = true, optional = true }
 semver           = { workspace = true, optional = true }
 moka             = { workspace = true }
-ogcapi-types     = { workspace = true, optional = true }
 geojson          = { workspace = true, optional = true }
 cql2             = { workspace = true, optional = true }
 
@@ -103,7 +101,6 @@ parquet          = { workspace = true, optional = true }
 arrow-array      = { workspace = true, optional = true }
 arrow-schema     = { workspace = true, optional = true }
 arrow-cast       = { workspace = true, optional = true }
-geo              = { workspace = true, optional = true }
 
 # DuckDB support (optional)
 duckdb           = { workspace = true, optional = true }
@@ -115,7 +112,7 @@ duckdb           = { workspace = true, optional = true }
 # the two transports we expose: stdio (`transport-io`) for local clients
 # like Claude Desktop and Streamable HTTP for remote clients (Cursor, MCP
 # Inspector, claude.ai via mcp-remote bridges).
-rmcp             = { version = "3.11.0", optional = true, features = ["transport-io", "transport-streamable-http-server"] }
+rmcp             = { version = "3.12.0", optional = true, features = ["transport-io", "transport-streamable-http-server"] }
 schemars         = { version = "1.2.3", optional = true }
 base64           = { version = "0.23.1", optional = true }
 
@@ -126,7 +123,6 @@ base64           = { version = "0.23.1", optional = true }
 # bearer comparisons; declared optional under `mcp` so it does not enter
 # default builds even though it is a transitive dep via `rsa`.
 jsonwebtoken     = { version = "12.0.0", optional = true, default-features = false, features = ["rust_crypto", "use_pem"] }
-askama           = { version = "0.16.1", optional = true }
 serde_urlencoded = { version = "0.7.1", optional = true }
 rsa              = { version = "0.10.0", optional = true }
 subtle           = { workspace = true, optional = true }
@@ -134,7 +130,7 @@ subtle           = { workspace = true, optional = true }
 [features]
 default = ["postgres", "raster", "mlt", "cloud", "stac", "dem", "cel"]
 frontend = ["rust-embed"]
-postgres = ["deadpool-postgres", "tokio-postgres", "postgres-types", "semver", "dep:ogcapi-types", "dep:geojson", "dep:cql2"]
+postgres = ["deadpool-postgres", "tokio-postgres", "postgres-types", "semver", "dep:geojson", "dep:cql2"]
 postgres-integration = ["postgres"]
 raster = ["gdal", "dep:gdal-sys", "dep:ndarray", "dep:exmex"]
 cloud = ["object_store", "url", "pmtiles/object-store"]
@@ -142,7 +138,7 @@ sftp = ["dep:russh", "dep:russh-sftp"]
 mlt = ["mlt-core", "dep:prost", "geo-types"]
 # Per-feature CEL filtering of vector tiles (`?filter=` + `[sources.filter]`).
 cel = ["dep:cel"]
-geoparquet = ["dep:parquet", "dep:arrow-array", "dep:arrow-schema", "dep:arrow-cast", "dep:geo", "dep:prost"]
+geoparquet = ["dep:parquet", "dep:arrow-array", "dep:arrow-schema", "dep:arrow-cast", "dep:prost"]
 duckdb = ["dep:duckdb", "dep:prost"]
 stac = ["raster", "dep:stac"]
 dem = ["raster"]
@@ -155,7 +151,6 @@ mcp = [
   "dep:schemars",
   "dep:base64",
   "dep:jsonwebtoken",
-  "dep:askama",
   "dep:serde_urlencoded",
   "dep:rsa",
   "dep:subtle",
