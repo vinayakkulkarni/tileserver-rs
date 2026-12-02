@@ -222,19 +222,22 @@ impl StacSource {
         // match count; `0` disables the cap. See
         // [`SourceConfig::mosaic_max_assets`].
         if cfg.mosaic_max_assets > 0 && assets.len() > cfg.mosaic_max_assets {
-            let capped = rank_assets_for_tile(&assets, bbox, cfg.mosaic_max_assets);
+            let kept = rank_assets_for_tile(&assets, bbox, cfg.mosaic_max_assets);
             tracing::debug!(
                 z,
                 x,
                 y,
                 candidates = assets.len(),
-                kept = capped.len(),
+                kept = kept.len(),
                 cap = cfg.mosaic_max_assets,
                 "mosaic fan-out capped"
             );
-            if capped.len() == 1 {
-                return render_single_asset(&capped[0], &cfg.template, z, x, y).await;
+            if kept.len() == 1 {
+                return render_single_asset(&assets[kept[0]], &cfg.template, z, x, y).await;
             }
+            // Ranking yields indices, so neither this path nor `composite_mosaic`
+            // has to clone the kept assets.
+            let capped: Vec<&StacAsset> = kept.iter().map(|&i| &assets[i]).collect();
             return composite_mosaic(&capped, &cfg.template, z, x, y).await;
         }
 
@@ -242,7 +245,8 @@ impl StacSource {
             return render_single_asset(&assets[0], &cfg.template, z, x, y).await;
         }
 
-        composite_mosaic(&assets, &cfg.template, z, x, y).await
+        let all: Vec<&StacAsset> = assets.iter().collect();
+        composite_mosaic(&all, &cfg.template, z, x, y).await
     }
 }
 
@@ -473,30 +477,25 @@ pub fn compute_merged_bounds(assets: &[StacAsset]) -> Option<[f64; 4]> {
 /// set), fall back to the first `max` assets in input order so a tile is never
 /// rendered empty purely because of this filter.
 #[must_use]
-fn rank_assets_for_tile(assets: &[StacAsset], tile_bbox: [f64; 4], max: usize) -> Vec<StacAsset> {
-    let mut scored: Vec<(f64, usize, &StacAsset)> = assets
+fn rank_assets_for_tile(assets: &[StacAsset], tile_bbox: [f64; 4], max: usize) -> Vec<usize> {
+    let mut scored: Vec<(f64, usize)> = assets
         .iter()
         .enumerate()
-        .map(|(i, a)| (bbox_intersection_area(a.bbox, tile_bbox), i, a))
-        .filter(|(area, _, _)| *area > 0.0)
+        .map(|(i, a)| (bbox_intersection_area(a.bbox, tile_bbox), i))
+        .filter(|(area, _)| *area > 0.0)
         .collect();
 
     if scored.is_empty() {
-        return assets.iter().take(max).cloned().collect();
+        return (0..assets.len().min(max)).collect();
     }
 
     // Sort by area desc, then by original index asc (stable priority order).
-    scored.sort_by(|a, b| {
-        b.0.partial_cmp(&a.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.1.cmp(&b.1))
-    });
+    // `total_cmp` is a total order, so there is no "incomparable" case to fall
+    // back on. (A NaN area cannot reach here: the `> 0.0` filter above drops
+    // it, since `NaN > 0.0` is false.)
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
-    scored
-        .into_iter()
-        .take(max)
-        .map(|(_, _, a)| a.clone())
-        .collect()
+    scored.into_iter().take(max).map(|(_, i)| i).collect()
 }
 
 /// Area of the intersection of two WGS-84 bboxes, in square degrees.
@@ -721,7 +720,7 @@ async fn render_single_asset(
 /// asset decode failures are *not* propagated — they are logged and
 /// the asset is dropped from the composite.
 async fn composite_mosaic(
-    assets: &[StacAsset],
+    assets: &[&StacAsset],
     template: &SourceConfig,
     z: u8,
     x: u32,
@@ -793,17 +792,20 @@ fn composite_rendered(
 ///   assets with no metadata at the end (treated as worst case so an
 ///   explicitly-clear asset always wins over an unlabelled one).
 /// - All other methods: preserve input order (STAC's own ranking).
-fn order_assets_for_method(
-    assets: &[StacAsset],
+fn order_assets_for_method<'a>(
+    assets: &[&'a StacAsset],
     method: crate::config::PixelSelectionMethod,
-) -> Vec<StacAsset> {
+) -> Vec<&'a StacAsset> {
     use crate::config::PixelSelectionMethod;
-    let mut out = assets.to_vec();
+    // Only the references are copied; the assets themselves stay put.
+    let mut out: Vec<&StacAsset> = assets.to_vec();
     if method == PixelSelectionMethod::LowestCloudCover {
         out.sort_by(|a, b| {
+            // `total_cmp` keeps this a total order: a NaN cloud cover sorts as
+            // the worst value, matching how `None` is already treated.
             let ak = a.cloud_cover.unwrap_or(f64::INFINITY);
             let bk = b.cloud_cover.unwrap_or(f64::INFINITY);
-            ak.partial_cmp(&bk).unwrap_or(std::cmp::Ordering::Equal)
+            ak.total_cmp(&bk)
         });
     }
     out
@@ -1459,12 +1461,13 @@ mod tests {
 
     #[test]
     fn test_order_assets_for_method_first_preserves_order() {
-        let assets = vec![
+        let assets = [
             make_asset_with_cloud_cover("a", Some(50.0)),
             make_asset_with_cloud_cover("b", Some(10.0)),
             make_asset_with_cloud_cover("c", Some(30.0)),
         ];
-        let ordered = order_assets_for_method(&assets, crate::config::PixelSelectionMethod::First);
+        let refs: Vec<&StacAsset> = assets.iter().collect();
+        let ordered = order_assets_for_method(&refs, crate::config::PixelSelectionMethod::First);
         assert_eq!(ordered[0].id, "a");
         assert_eq!(ordered[1].id, "b");
         assert_eq!(ordered[2].id, "c");
@@ -1472,15 +1475,14 @@ mod tests {
 
     #[test]
     fn test_order_assets_for_method_lowest_cloud_cover_sorts() {
-        let assets = vec![
+        let assets = [
             make_asset_with_cloud_cover("a", Some(50.0)),
             make_asset_with_cloud_cover("b", Some(10.0)),
             make_asset_with_cloud_cover("c", Some(30.0)),
         ];
-        let ordered = order_assets_for_method(
-            &assets,
-            crate::config::PixelSelectionMethod::LowestCloudCover,
-        );
+        let refs: Vec<&StacAsset> = assets.iter().collect();
+        let ordered =
+            order_assets_for_method(&refs, crate::config::PixelSelectionMethod::LowestCloudCover);
         assert_eq!(ordered[0].id, "b");
         assert_eq!(ordered[1].id, "c");
         assert_eq!(ordered[2].id, "a");
@@ -1488,15 +1490,14 @@ mod tests {
 
     #[test]
     fn test_order_assets_for_method_lowest_cloud_cover_missing_treated_as_worst() {
-        let assets = vec![
+        let assets = [
             make_asset_with_cloud_cover("a", None),
             make_asset_with_cloud_cover("b", Some(20.0)),
             make_asset_with_cloud_cover("c", Some(5.0)),
         ];
-        let ordered = order_assets_for_method(
-            &assets,
-            crate::config::PixelSelectionMethod::LowestCloudCover,
-        );
+        let refs: Vec<&StacAsset> = assets.iter().collect();
+        let ordered =
+            order_assets_for_method(&refs, crate::config::PixelSelectionMethod::LowestCloudCover);
         assert_eq!(ordered[0].id, "c");
         assert_eq!(ordered[1].id, "b");
         assert_eq!(ordered[2].id, "a");
@@ -1623,8 +1624,8 @@ mod tests {
         let kept = rank_assets_for_tile(&assets, tile, 2);
         assert_eq!(kept.len(), 2);
         // Best coverage first, so the composite is as complete as the cap allows.
-        assert_eq!(kept[0].id, "full");
-        assert_eq!(kept[1].id, "half");
+        assert_eq!(assets[kept[0]].id, "full");
+        assert_eq!(assets[kept[1]].id, "half");
     }
 
     #[test]
@@ -1639,7 +1640,7 @@ mod tests {
         ];
         let kept = rank_assets_for_tile(&assets, tile, 8);
         assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0].id, "inside");
+        assert_eq!(assets[kept[0]].id, "inside");
     }
 
     #[test]
@@ -1653,7 +1654,7 @@ mod tests {
         ];
         let kept = rank_assets_for_tile(&assets, tile, 1);
         assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0].id, "first");
+        assert_eq!(assets[kept[0]].id, "first");
     }
 
     #[test]
@@ -1667,7 +1668,7 @@ mod tests {
         ];
         let kept = rank_assets_for_tile(&assets, tile, 1);
         assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0].id, "a");
+        assert_eq!(assets[kept[0]].id, "a");
     }
 
     #[test]
