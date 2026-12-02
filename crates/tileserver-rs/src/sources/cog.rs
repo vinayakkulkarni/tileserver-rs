@@ -936,6 +936,7 @@ mod tests {
             asset_role: "data".to_string(),
             dynamic: false,
             max_items: 500,
+            mosaic_max_assets: 8,
             stac_bbox: None,
             pixel_selection: crate::config::PixelSelectionMethod::First,
             tile_path_template: None,
