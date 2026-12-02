@@ -8,22 +8,36 @@
 //! reports the service as unreachable.
 //!
 //! This module collapses that burst. Searches are keyed by the exact search
-//! parameters (api, collection, role, caps, rounded bbox), and:
+//! parameters (api, collection, role, caps, snapped bbox), and:
 //!
 //! - **Single-flight**: concurrent callers for the same key await one in-flight
 //!   upstream request instead of each issuing their own.
 //! - **Short TTL**: a completed result is reused for a brief window, so a
 //!   pan/zoom burst that straddles the request boundary still costs one call.
 //!
+//! Both are provided by [`moka::future::Cache::try_get_with`] rather than a
+//! hand-rolled entry map. That is deliberate: moka's single-flight is
+//! *cancellation-safe*. If the leader future is dropped (the client cancels the
+//! tile request), moka's waiter guard marks the waiter aborted and a blocked
+//! follower retries from the beginning, becoming the new leader. A hand-rolled
+//! implementation has to reproduce that correctly or followers hang forever.
+//!
 //! The cache is process-global and bounded by entry count and TTL. It holds
 //! only the discovered asset list (stable metadata), never tile pixels, so its
 //! footprint is small and its entries are cheap to clone.
+//!
+//! # Errors are not cached
+//!
+//! `try_get_with` shares an error with the callers already waiting on that
+//! in-flight attempt, but does not store it. A subsequent caller retries
+//! upstream. That is the intended behaviour for transient STAC failures: a
+//! single 502 should not be served from cache for the rest of the TTL window.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::fmt;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
-use tokio::sync::broadcast;
+use moka::future::Cache;
 
 use super::stac::StacAsset;
 use crate::error::TileServerError;
@@ -38,35 +52,93 @@ use crate::error::TileServerError;
 const DEFAULT_TTL_SECONDS: u64 = 10;
 
 /// Hard ceiling on cache entries. Keys are per-bbox; a long session across a
-/// wide area would otherwise grow the map without bound. Tiny compared to the
+/// wide area would otherwise grow the cache without bound. Tiny compared to the
 /// tile cache — each entry is a handful of asset metadata records.
-const DEFAULT_MAX_ENTRIES: usize = 512;
+const DEFAULT_MAX_ENTRIES: u64 = 512;
 
-/// Result of an upstream bbox search: the asset list, or the error string the
-/// first caller saw. Shared read-only across coalesced callers.
-type SearchOutcome = Result<Vec<StacAsset>, String>;
-
-/// One in-flight or completed search, shared by reference through the map.
+/// Coarse grid the query bbox is snapped to before it becomes part of a key.
 ///
-/// `result` is `None` while the first caller is still awaiting the upstream
-/// request; followers subscribe to `notify` and await the same completion. Once
-/// filled, the entry serves as a plain TTL cache.
-struct Entry {
-    /// Broadcast channel used to wake followers when the first caller finishes.
-    /// Each in-flight entry has exactly one sender (held by the map) and any
-    /// number of receivers (the follower callers).
-    notify: broadcast::Sender<()>,
-    /// Filled once the first caller completes (success or error).
-    result: Option<SearchOutcome>,
-    /// When the entry was completed; drives TTL expiry. `None` while in flight.
-    completed_at: Option<Instant>,
+/// STAC search is a bbox query, so near-identical boxes return the same items.
+/// Snapping to a coarse grid lets them share one upstream call. 0.05° is small
+/// relative to a z10 tile (~0.35° wide) yet coarse enough to merge a cluster,
+/// and it far exceeds the sub-metre differences between neighbouring tiles.
+pub const STAC_BBOX_KEY_GRID: f64 = 0.05;
+
+/// Identity of one upstream bbox search.
+///
+/// A struct, not a `format!`-built `String`: this is constructed on every tile
+/// request, and formatting four floats plus three strings into a heap `String`
+/// per tile is pure allocation churn. Here the variable-length parts are
+/// `Arc<str>`, so cloning a key is a pointer bump, and the bbox is compared as
+/// raw bits rather than parsed back out of text.
+///
+/// The fields are exactly the ones that change the upstream result: the API
+/// root, collection, asset role, page cap, and the snapped bbox.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct SearchKey {
+    api_url: Arc<str>,
+    collection: Arc<str>,
+    asset_role: Arc<str>,
+    max_items: usize,
+    /// Snapped `[west, south, east, north]`, each as `f64::to_bits`.
+    bbox_bits: [u64; 4],
+}
+
+impl SearchKey {
+    /// Build a key, snapping the bbox to [`STAC_BBOX_KEY_GRID`].
+    #[must_use]
+    pub fn new(
+        api_url: &str,
+        collection: &str,
+        asset_role: &str,
+        max_items: usize,
+        bbox: [f64; 4],
+    ) -> Self {
+        Self {
+            api_url: Arc::from(api_url),
+            collection: Arc::from(collection),
+            asset_role: Arc::from(asset_role),
+            max_items,
+            bbox_bits: bbox.map(snap_bits),
+        }
+    }
+}
+
+impl fmt::Debug for SearchKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SearchKey")
+            .field("api_url", &self.api_url)
+            .field("collection", &self.collection)
+            .field("asset_role", &self.asset_role)
+            .field("max_items", &self.max_items)
+            .field("bbox", &self.bbox_bits.map(f64::from_bits))
+            .finish()
+    }
+}
+
+/// Snap one coordinate to the key grid and return its bits.
+///
+/// `to_bits` makes two details newly load-bearing, so both are handled here
+/// rather than left to chance:
+///
+/// - `-0.0` and `0.0` are numerically equal but have different bit patterns,
+///   so they would hash to separate keys. Both normalize to `0.0`.
+/// - Non-finite input (a malformed bbox) would otherwise produce a distinct
+///   key per NaN payload. All non-finite values collapse to one sentinel so a
+///   bad bbox cannot spray entries across the cache.
+fn snap_bits(v: f64) -> u64 {
+    if !v.is_finite() {
+        return u64::MAX;
+    }
+    let snapped = (v / STAC_BBOX_KEY_GRID).round() * STAC_BBOX_KEY_GRID;
+    // `+ 0.0` turns `-0.0` into `0.0` without disturbing any other value.
+    (snapped + 0.0).to_bits()
 }
 
 /// Process-global cache of coalesced STAC bbox searches.
+#[derive(Clone)]
 pub struct SearchCache {
-    ttl: Duration,
-    max_entries: usize,
-    entries: StdMutex<HashMap<String, Arc<StdMutex<Entry>>>>,
+    cache: Cache<SearchKey, Vec<StacAsset>>,
 }
 
 static GLOBAL: OnceLock<SearchCache> = OnceLock::new();
@@ -74,20 +146,25 @@ static GLOBAL: OnceLock<SearchCache> = OnceLock::new();
 /// Access the process-global [`SearchCache`].
 #[must_use]
 pub fn global() -> &'static SearchCache {
-    GLOBAL.get_or_init(|| {
-        SearchCache::new(
+    GLOBAL.get_or_init(SearchCache::default)
+}
+
+impl Default for SearchCache {
+    fn default() -> Self {
+        Self::new(
             Duration::from_secs(DEFAULT_TTL_SECONDS),
             DEFAULT_MAX_ENTRIES,
         )
-    })
+    }
 }
 
 impl SearchCache {
-    fn new(ttl: Duration, max_entries: usize) -> Self {
+    fn new(ttl: Duration, max_entries: u64) -> Self {
         Self {
-            ttl,
-            max_entries,
-            entries: StdMutex::new(HashMap::new()),
+            cache: Cache::builder()
+                .max_capacity(max_entries)
+                .time_to_live(ttl)
+                .build(),
         }
     }
 
@@ -96,145 +173,31 @@ impl SearchCache {
     ///
     /// Only the **first** caller for a given key runs `search`; every caller
     /// that arrives while it is in flight awaits the same outcome. A completed
-    /// outcome is served from cache until the TTL elapses.
+    /// outcome is served from cache until the TTL elapses. An error is shared
+    /// with those in-flight waiters but not cached — see the module docs.
+    ///
+    /// Cancellation is handled by moka: if the leading future is dropped, a
+    /// waiting follower takes over instead of hanging.
+    ///
+    /// # Errors
+    ///
+    /// Returns the shared [`TileServerError`] from the upstream search.
     pub async fn get_or_search<F, Fut>(
         &self,
-        key: String,
+        key: SearchKey,
         search: F,
-    ) -> std::result::Result<Vec<StacAsset>, TileServerError>
+    ) -> std::result::Result<Vec<StacAsset>, Arc<TileServerError>>
     where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = std::result::Result<Vec<StacAsset>, TileServerError>>,
     {
-        // Decide the caller's role under the lock, then drop it before any
-        // `await`: holding a std mutex across an await is a deadlock hazard.
-        enum Role {
-            Leader(Arc<StdMutex<Entry>>),
-            Follower(broadcast::Receiver<()>, Arc<StdMutex<Entry>>),
-            Cached(Vec<StacAsset>),
-            CachedError(String),
-        }
-
-        let role = {
-            let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            self.expire_locked(&mut map);
-
-            match map.get(&key) {
-                Some(entry) => {
-                    let entry = Arc::clone(entry);
-                    let guard = entry.lock().unwrap_or_else(|e| e.into_inner());
-                    match &guard.result {
-                        // Completed long enough ago to still be present: serve
-                        // it (expiry above already dropped stale ones).
-                        Some(Ok(assets)) => Role::Cached(assets.clone()),
-                        Some(Err(msg)) => Role::CachedError(msg.clone()),
-                        None => {
-                            // In flight: subscribe before releasing the entry
-                            // lock so a completion cannot be missed.
-                            let rx = guard.notify.subscribe();
-                            drop(guard);
-                            Role::Follower(rx, entry)
-                        }
-                    }
-                }
-                None => {
-                    // First caller: insert an in-flight entry and lead.
-                    let (tx, _rx) = broadcast::channel(1);
-                    let entry = Arc::new(StdMutex::new(Entry {
-                        notify: tx,
-                        result: None,
-                        completed_at: None,
-                    }));
-                    map.insert(key.clone(), Arc::clone(&entry));
-                    // Enforce the ceiling again after inserting. The trim above
-                    // runs BEFORE this insertion, so a cache already at exactly
-                    // `max_entries` would grow to `max_entries + 1` and stay
-                    // there — the ceiling would never actually be honoured.
-                    // The entry inserted here is in-flight (`completed_at` is
-                    // `None`), and eviction only considers completed entries,
-                    // so re-running the trim cannot evict the caller's own
-                    // entry or orphan its followers.
-                    self.expire_locked(&mut map);
-                    Role::Leader(entry)
-                }
-            }
-        };
-
-        match role {
-            Role::Cached(assets) => Ok(assets),
-            Role::CachedError(msg) => Err(TileServerError::StacError(msg)),
-            Role::Follower(mut rx, entry) => {
-                // Await the leader's completion signal. A `RecvError` means the
-                // leader already finished and dropped the sender — the outcome
-                // is in `entry.result`, so fall through and read it.
-                let _ = rx.recv().await;
-                let guard = entry.lock().unwrap_or_else(|e| e.into_inner());
-                match &guard.result {
-                    Some(Ok(assets)) => Ok(assets.clone()),
-                    Some(Err(msg)) => Err(TileServerError::StacError(msg.clone())),
-                    None => Err(TileServerError::StacError(
-                        "coalesced stac search ended without a result".to_string(),
-                    )),
-                }
-            }
-            Role::Leader(entry) => {
-                let outcome = search().await;
-                let (notify, stored) = {
-                    let mut guard = entry.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.result = Some(match &outcome {
-                        Ok(assets) => Ok(assets.clone()),
-                        Err(e) => Err(e.to_string()),
-                    });
-                    guard.completed_at = Some(Instant::now());
-                    (guard.notify.clone(), guard.result.clone())
-                };
-                // Wake followers, then release the sender.
-                let _ = notify.send(());
-                drop(notify);
-                match stored {
-                    Some(Ok(assets)) => Ok(assets),
-                    Some(Err(msg)) => Err(TileServerError::StacError(msg)),
-                    None => unreachable!("leader just stored a result"),
-                }
-            }
-        }
+        self.cache.try_get_with(key, search()).await
     }
 
-    /// Drop completed entries whose TTL has elapsed. In-flight entries are
-    /// never expired (they have no `completed_at`).
-    fn expire_locked(&self, map: &mut HashMap<String, Arc<StdMutex<Entry>>>) {
-        let now = Instant::now();
-        map.retain(|_, entry| {
-            let guard = entry.lock().unwrap_or_else(|e| e.into_inner());
-            match guard.completed_at {
-                Some(done) => now.duration_since(done) < self.ttl,
-                None => true,
-            }
-        });
-
-        // Enforce the entry ceiling. If still over after expiry, drop the
-        // oldest completed entries; in-flight ones are retained regardless
-        // (dropping them would orphan their followers).
-        if map.len() > self.max_entries {
-            let mut completed: Vec<(String, Instant)> = map
-                .iter()
-                .filter_map(|(k, v)| {
-                    let guard = v.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.completed_at.map(|t| (k.clone(), t))
-                })
-                .collect();
-            completed.sort_by_key(|(_, t)| *t);
-            let excess = map.len() - self.max_entries;
-            for (k, _) in completed.into_iter().take(excess) {
-                map.remove(&k);
-            }
-        }
-    }
-
-    /// Number of cached (in-flight or completed) entries. Test helper.
+    /// Number of cached entries. Test helper.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.entries.lock().unwrap_or_else(|e| e.into_inner()).len()
+        usize::try_from(self.cache.entry_count()).unwrap_or(usize::MAX)
     }
 
     /// Whether the cache holds no entries. Test helper.
@@ -243,12 +206,15 @@ impl SearchCache {
         self.len() == 0
     }
 
-    /// Remove every entry. Test helper, so tests do not observe each other.
+    /// Remove every entry, so tests do not observe each other. Test helper.
     pub fn clear(&self) {
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        self.cache.invalidate_all();
+    }
+
+    /// Let moka finish outstanding bookkeeping (eviction, insertion). Test
+    /// helper: `entry_count` is an estimate until pending tasks run.
+    pub async fn settle(&self) {
+        self.cache.run_pending_tasks().await;
     }
 }
 
@@ -256,6 +222,7 @@ impl SearchCache {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::time::timeout;
 
     fn asset(id: &str) -> StacAsset {
         StacAsset {
@@ -268,6 +235,51 @@ mod tests {
         }
     }
 
+    fn key(k: &str) -> SearchKey {
+        SearchKey::new(k, "c", "visual", 10, [0.0, 0.0, 1.0, 1.0])
+    }
+
+    /// A follower must never be left waiting on a leader that was dropped.
+    ///
+    /// This is the regression test for the cancellation bug: the old
+    /// hand-rolled version kept a `broadcast` sender inside the abandoned
+    /// entry, so `recv().await` never returned and the follower hung for the
+    /// lifetime of the process. The timeout makes a regression fail loudly
+    /// instead of wedging the test suite.
+    #[tokio::test]
+    async fn dropped_leader_does_not_strand_followers() {
+        let cache = SearchCache::new(Duration::from_secs(10), 64);
+
+        // Start a leader whose init future will never finish on its own.
+        let leader = tokio::spawn({
+            let cache = cache.clone();
+            async move {
+                cache
+                    .get_or_search(key("k"), || async {
+                        tokio::time::sleep(Duration::from_secs(3600)).await;
+                        Ok(vec![asset("leader")])
+                    })
+                    .await
+            }
+        });
+
+        // Let the leader register its waiter before cancelling it.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        leader.abort();
+        let _ = leader.await;
+
+        // A follower arriving after the abort must complete. moka hands
+        // leadership over rather than leaving a dead waiter behind.
+        let follower = timeout(
+            Duration::from_secs(5),
+            cache.get_or_search(key("k"), || async { Ok(vec![asset("follower")]) }),
+        )
+        .await;
+
+        let result = follower.expect("follower must not hang after the leader is dropped");
+        assert_eq!(result.expect("follower should succeed").len(), 1);
+    }
+
     #[tokio::test]
     async fn single_flight_collapses_concurrent_callers() {
         let cache = SearchCache::new(Duration::from_secs(10), 64);
@@ -275,11 +287,11 @@ mod tests {
 
         let mut handles = Vec::new();
         for _ in 0..16 {
-            let cache_ref = &cache;
+            let cache = cache.clone();
             let calls = Arc::clone(&calls);
             handles.push(async move {
-                cache_ref
-                    .get_or_search("k".to_string(), || async move {
+                cache
+                    .get_or_search(key("k"), || async move {
                         calls.fetch_add(1, Ordering::SeqCst);
                         // Give followers time to join while this is in flight.
                         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -308,7 +320,7 @@ mod tests {
         for _ in 0..3 {
             let calls = Arc::clone(&calls);
             cache
-                .get_or_search("k".to_string(), || async move {
+                .get_or_search(key("k"), || async move {
                     calls.fetch_add(1, Ordering::SeqCst);
                     Ok(vec![asset("a")])
                 })
@@ -326,13 +338,13 @@ mod tests {
         for _ in 0..2 {
             let calls = Arc::clone(&calls);
             cache
-                .get_or_search("k".to_string(), || async move {
+                .get_or_search(key("k"), || async move {
                     calls.fetch_add(1, Ordering::SeqCst);
                     Ok(vec![asset("a")])
                 })
                 .await
                 .expect("ok");
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(
             calls.load(Ordering::SeqCst),
@@ -342,17 +354,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn error_is_shared_and_not_retried_by_followers() {
+    async fn error_is_shared_with_waiters_but_not_cached() {
         let cache = SearchCache::new(Duration::from_secs(10), 64);
         let calls = Arc::new(AtomicUsize::new(0));
 
+        // A burst of concurrent callers: one upstream attempt, and every
+        // waiter sees the error.
         let mut handles = Vec::new();
         for _ in 0..5 {
-            let cache_ref = &cache;
+            let cache = cache.clone();
             let calls = Arc::clone(&calls);
             handles.push(async move {
-                cache_ref
-                    .get_or_search("k".to_string(), || async move {
+                cache
+                    .get_or_search(key("k"), || async move {
                         calls.fetch_add(1, Ordering::SeqCst);
                         tokio::time::sleep(Duration::from_millis(20)).await;
                         Err(TileServerError::StacError("boom".to_string()))
@@ -364,8 +378,24 @@ mod tests {
 
         assert_eq!(calls.load(Ordering::SeqCst), 1, "one upstream attempt");
         for r in results {
-            assert!(r.is_err(), "every coalesced caller sees the error");
+            let err = r.expect_err("every coalesced caller sees the error");
+            assert!(err.to_string().contains("boom"), "{err}");
         }
+
+        // But the error is NOT cached: a later caller retries upstream. A
+        // transient failure must not poison the key for the whole TTL.
+        cache
+            .get_or_search(key("k"), || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![asset("recovered")])
+            })
+            .await
+            .expect("a retry after an error should reach upstream");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "errors must not be served from cache"
+        );
     }
 
     #[tokio::test]
@@ -373,12 +403,14 @@ mod tests {
         let cache = SearchCache::new(Duration::from_secs(10), 64);
         let calls = Arc::new(AtomicUsize::new(0));
 
-        for key in ["a", "b", "a", "c"] {
+        for k in ["a", "b", "a", "c"] {
+            let cache = cache.clone();
             let calls = Arc::clone(&calls);
+            let k = k.to_string();
             cache
-                .get_or_search(key.to_string(), || async move {
+                .get_or_search(key(&k), || async move {
                     calls.fetch_add(1, Ordering::SeqCst);
-                    Ok(vec![asset(key)])
+                    Ok(vec![asset(&k)])
                 })
                 .await
                 .expect("ok");
@@ -387,27 +419,70 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 
-    #[test]
-    fn entry_ceiling_is_enforced() {
+    #[tokio::test]
+    async fn entry_ceiling_is_enforced() {
         let cache = SearchCache::new(Duration::from_secs(60), 4);
-        // Insert 10 completed entries directly via the runtime-less path:
-        // a zero-length future completed through a current-thread runtime.
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        for i in 0..10 {
-            rt.block_on(async {
-                cache
-                    .get_or_search(format!("k{i}"), || async { Ok(vec![asset("a")]) })
-                    .await
-                    .expect("ok");
-            });
+        for i in 0..64 {
+            cache
+                .get_or_search(key(&format!("k{i}")), || async { Ok(vec![asset("a")]) })
+                .await
+                .expect("ok");
         }
+        cache.settle().await;
         assert!(
             cache.len() <= 4,
-            "entry ceiling must cap the map, got {}",
+            "entry ceiling must cap the cache, got {}",
             cache.len()
+        );
+    }
+
+    #[test]
+    fn snapped_negative_zero_and_zero_share_a_key() {
+        // `to_bits` distinguishes -0.0 from 0.0; the key must not.
+        let a = SearchKey::new("api", "c", "r", 10, [-0.0, -0.0, 0.0, 0.0]);
+        let b = SearchKey::new("api", "c", "r", 10, [0.0, 0.0, -0.0, -0.0]);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn non_finite_bbox_does_not_panic_and_is_stable() {
+        // A malformed bbox must produce a usable key, not a panic, and the
+        // same malformed input must key identically each time.
+        let a = SearchKey::new("api", "c", "r", 10, [f64::NAN, f64::INFINITY, 0.0, -1.0]);
+        let b = SearchKey::new("api", "c", "r", 10, [f64::NAN, f64::INFINITY, 0.0, -1.0]);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn bbox_is_snapped_to_the_grid() {
+        // Two boxes inside the same 0.05° cell must share a key.
+        let a = SearchKey::new("api", "c", "r", 10, [14.001, 49.901, 14.049, 49.949]);
+        let b = SearchKey::new("api", "c", "r", 10, [14.002, 49.902, 14.048, 49.948]);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn differing_parameters_produce_different_keys() {
+        let base = SearchKey::new("api", "c", "r", 10, [0.0, 0.0, 1.0, 1.0]);
+        assert_ne!(
+            base,
+            SearchKey::new("other", "c", "r", 10, [0.0, 0.0, 1.0, 1.0])
+        );
+        assert_ne!(
+            base,
+            SearchKey::new("api", "c2", "r", 10, [0.0, 0.0, 1.0, 1.0])
+        );
+        assert_ne!(
+            base,
+            SearchKey::new("api", "c", "r2", 10, [0.0, 0.0, 1.0, 1.0])
+        );
+        assert_ne!(
+            base,
+            SearchKey::new("api", "c", "r", 11, [0.0, 0.0, 1.0, 1.0])
+        );
+        assert_ne!(
+            base,
+            SearchKey::new("api", "c", "r", 10, [0.0, 0.0, 1.0, 2.0])
         );
     }
 }

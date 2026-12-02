@@ -62,11 +62,15 @@ pub struct StacSource {
 #[derive(Clone)]
 struct DynamicConfig {
     /// STAC API root URL (same as static path).
-    api_url: String,
+    ///
+    /// `Arc<str>` rather than `String`: every tile request clones these into a
+    /// [`SearchKey`], and an `Arc` clone is a pointer bump instead of a heap
+    /// copy on the hot path.
+    api_url: Arc<str>,
     /// Collection id to search within.
-    collection: String,
+    collection: Arc<str>,
     /// Asset role used to pick the COG asset out of returned items.
-    asset_role: String,
+    asset_role: Arc<str>,
     /// Upper bound on items inspected per tile.
     max_items: usize,
     /// Base SourceConfig cloned into each ad-hoc [`CogSource`].
@@ -109,9 +113,9 @@ impl StacSource {
 
         let dynamic = if config.dynamic {
             Some(DynamicConfig {
-                api_url: api_url.to_string(),
-                collection: collection.to_string(),
-                asset_role: asset_role.to_string(),
+                api_url: Arc::from(api_url.as_str()),
+                collection: Arc::from(collection),
+                asset_role: Arc::from(asset_role.as_str()),
                 max_items,
                 template: config.clone(),
             })
@@ -469,38 +473,6 @@ pub fn tile_to_wgs84_bbox(z: u8, x: u32, y: u32) -> [f64; 4] {
 /// # Errors
 ///
 /// Returns [`TileServerError::StacError`] on HTTP or JSON failure.
-/// Grid when rounding a tile bbox before using it as a coalescing key.
-///
-/// Adjacent tiles in one viewport map to slightly different WGS-84 bboxes; the
-/// STAC search is a bbox query, so near-identical boxes return the same items.
-/// Snapping to a coarse grid lets them share one upstream call. 0.05° is small
-/// relative to a z10 tile (~0.35° wide) yet coarse enough to merge a cluster,
-/// and it far exceeds the sub-metre differences between neighbouring tiles.
-const STAC_BBOX_KEY_GRID: f64 = 0.05;
-
-/// Build the coalescing key for a bbox search.
-///
-/// Includes every parameter that affects the upstream result (api, collection,
-/// asset role, and the page size) plus the grid-snapped bbox, so two calls
-/// share a key only when the search is genuinely identical.
-#[must_use]
-fn search_cache_key(
-    api_url: &str,
-    collection: &str,
-    asset_role: &str,
-    max_items: usize,
-    bbox: [f64; 4],
-) -> String {
-    let snap = |v: f64| (v / STAC_BBOX_KEY_GRID).round() * STAC_BBOX_KEY_GRID;
-    format!(
-        "{api_url}|{collection}|{asset_role}|{max_items}|{},{},{},{}",
-        snap(bbox[0]),
-        snap(bbox[1]),
-        snap(bbox[2]),
-        snap(bbox[3]),
-    )
-}
-
 /// Discover COG assets for a bbox, coalescing identical searches.
 ///
 /// This is the entry point used by the dynamic per-tile path. It routes the
@@ -510,15 +482,16 @@ fn search_cache_key(
 ///
 /// # Errors
 ///
-/// Propagates [`TileServerError::StacError`] from the upstream search.
+/// Returns the upstream [`TileServerError`], shared behind an [`Arc`] so a
+/// coalesced burst does not clone (and `TileServerError` is not `Clone`).
 pub async fn discover_assets_by_bbox(
     api_url: &str,
     collection: &str,
     asset_role: &str,
     max_items: usize,
     bbox: [f64; 4],
-) -> Result<Vec<StacAsset>> {
-    let key = search_cache_key(api_url, collection, asset_role, max_items, bbox);
+) -> std::result::Result<Vec<StacAsset>, Arc<TileServerError>> {
+    let key = super::search_cache::SearchKey::new(api_url, collection, asset_role, max_items, bbox);
     super::search_cache::global()
         .get_or_search(key, || {
             search_assets_by_bbox(api_url, collection, asset_role, max_items, bbox)
@@ -1749,7 +1722,7 @@ mod mock_api_tests {
             .await
             .unwrap();
         if let Some(dynamic) = source.dynamic.as_mut() {
-            dynamic.api_url = format!("{base}/down");
+            dynamic.api_url = Arc::from(format!("{base}/down").as_str());
         }
         assert!(source.get_tile(10, 163, 395).await.unwrap().is_none());
     }
