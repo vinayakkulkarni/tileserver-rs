@@ -22,7 +22,7 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@comark/nuxt": "catalog:client",
+    "@comark/vue": "catalog:client",
     "@geoql/v-maplibre": "catalog:client",
     "@lucide/vue": "catalog:default",
     "@maplibre/mlt": "catalog:client",
@@ -62,6 +62,7 @@
     "@nuxt/eslint-config": "catalog:default",
     "@tailwindcss/vite": "catalog:default",
     "@types/geojson": "catalog:client",
+    "@types/google.maps": "catalog:default",
     "@types/node": "catalog:default",
     "@types/papaparse": "catalog:client",
     "@types/shpjs": "catalog:client",
