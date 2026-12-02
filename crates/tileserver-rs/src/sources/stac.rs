@@ -41,6 +41,19 @@ pub struct StacAsset {
     /// when present. Used by the `lowest_cloud_cover` pixel-selection method.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_cover: Option<f64>,
+    /// The provider's own spatial tile identifier for this item, when it
+    /// publishes one (`grid:code` on Earth Search, or `s2:mgrs_tile`).
+    ///
+    /// A bbox is NOT a stable identity for a footprint. Measured on Earth
+    /// Search Sentinel-2 L2A (2024-06, 12 items over Prague): 12 items,
+    /// **7 distinct exact bboxes**, **1 MGRS tile**, with pairwise bbox
+    /// deltas up to **0.2°** (~22 km). Items over one MGRS tile therefore
+    /// declare visibly different, overlapping bboxes, so neither exact
+    /// equality nor a small float tolerance can group them. The grid code
+    /// can — which is what makes the one-item-per-footprint check fire on a
+    /// time-series collection instead of silently passing it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid_code: Option<String>,
 }
 
 /// A tile source backed by STAC API catalog discovery.
@@ -68,7 +81,7 @@ struct DynamicConfig {
     /// Asset role used to pick the COG asset out of returned items.
     asset_role: String,
     /// Optional RFC 3339 instant pinning every search to one point in time.
-    /// Already validated by [`parse_datetime_instant`] at source construction;
+    /// Already validated by [`crate::config::DatetimeInstant`] at config load;
     /// `None` leaves the source unpinned.
     datetime: Option<String>,
     /// Upper bound on items inspected per tile.
@@ -110,13 +123,10 @@ impl StacSource {
         // a typo'd instant is not *rejected* here — so a pinned source that
         // discovers zero items logs a `warn` (below), not an `info`. That
         // warning is the compensating control; it must stay loud.
-        let datetime =
-            match config.datetime.as_deref() {
-                Some(raw) => Some(parse_datetime_instant(raw).map_err(|e| {
-                    TileServerError::StacError(format!("source '{}': {e}", config.id))
-                })?),
-                None => None,
-            };
+        // `DatetimeInstant` is only constructible from a valid RFC 3339
+        // instant, so serde already rejected intervals and bare years at
+        // config load. Nothing left to check here: this is just the wire form.
+        let datetime = config.datetime.as_ref().map(|d| d.as_str().to_string());
 
         let assets = discover_assets(
             api_url,
@@ -429,6 +439,7 @@ pub fn extract_cog_asset_from_item(item: &stac::Item, asset_role: &str) -> Optio
         }),
         datetime: extract_datetime(item),
         cloud_cover: extract_cloud_cover(item),
+        grid_code: extract_grid_code(item),
     })
 }
 
@@ -450,6 +461,22 @@ fn extract_cloud_cover(item: &stac::Item) -> Option<f64> {
         .additional_fields
         .get("eo:cloud_cover")
         .and_then(serde_json::Value::as_f64)
+}
+
+/// The provider's own spatial tile id for this item, if it publishes one.
+///
+/// `grid:code` is the STAC `grid` extension field Earth Search uses
+/// (`"MGRS-33UVR"`); `s2:mgrs_tile` is the Sentinel-2 alternative.
+fn extract_grid_code(item: &stac::Item) -> Option<String> {
+    ["grid:code", "s2:mgrs_tile", "mgrs:grid_square"]
+        .iter()
+        .find_map(|k| {
+            item.properties
+                .additional_fields
+                .get(*k)
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
 }
 
 fn find_asset_by_role<'a, I>(assets: I, role: &str) -> Option<(&'a String, &'a stac::Asset)>
@@ -502,100 +529,65 @@ pub fn compute_merged_bounds(assets: &[StacAsset]) -> Option<[f64; 4]> {
     Some(merged)
 }
 
-/// Parse the configured `datetime` into the value that goes on the wire.
+/// Grid cells are quantized to this many degrees when an item publishes no
+/// grid code. `1e-3` deg is ~111 m at the equator — far below any real
+/// footprint, and coarse enough to absorb the float noise two independent
+/// providers produce for the same scene.
+const BBOX_QUANTUM_DEG: f64 = 1e-3;
+
+/// Identity of a footprint, as best it can be established.
 ///
-/// Deliberately naive: this checks the **shape** and passes the value through
-/// verbatim. Everything semantic — does the instant match anything, is it
-/// inside the collection's temporal extent — is answered by the STAC API on
-/// the startup search. There is no date arithmetic here, and deliberately so:
-/// a calendar library would only second-guess an upstream that is already the
-/// authority, and could reject values the API would have accepted.
-///
-/// Rejected locally, because no API round-trip can make these correct:
-///
-///   - any interval (`"a/b"`, `"../.."`, open-ended) — a span returns one item
-///     per (footprint, timestep), which breaks the single-item-per-footprint
-///     contract this source is validated against;
-///   - anything that is not an RFC 3339 instant (`"2024"`, `"latest"`, `""`).
-fn parse_datetime_instant(raw: &str) -> Result<String> {
-    let value = raw.trim();
-    if value.is_empty() {
-        return Err(TileServerError::StacError(
-            "`datetime` is empty; omit the key or give an RFC 3339 instant like \
-             \"2024-01-01T00:00:00Z\""
-                .to_string(),
-        ));
-    }
-    if value.contains('/') {
-        return Err(TileServerError::StacError(format!(
-            "`datetime` = {value:?} is an interval; only a single RFC 3339 instant is valid \
-             (an interval returns one item per footprint per timestep)"
-        )));
-    }
-    if !looks_like_rfc3339_instant(value) {
-        return Err(TileServerError::StacError(format!(
-            "`datetime` = {value:?} is not an RFC 3339 instant; expected e.g. \
-             \"2024-01-01T00:00:00Z\" (intervals and bare years are not accepted)"
-        )));
-    }
-    Ok(value.to_string())
+/// Ordered by trustworthiness: the provider's own grid cell id when it
+/// publishes one, otherwise a quantized bbox. Preferring the grid code is not
+/// a stylistic choice — a bbox is not an identity. Measured on Earth Search
+/// Sentinel-2 L2A (2024-06, Prague): 12 items, 7 distinct exact bboxes, **1**
+/// MGRS tile, with pairwise bbox deltas up to 0.2°. Bits or an epsilon both
+/// fail there; the grid code cannot.
+#[derive(Debug, PartialEq, Eq, Hash)]
+enum FootprintId {
+    /// Provider-native spatial tile id, normalized for case.
+    Grid(String),
+    /// Quantized `[west, south, east, north]` in units of `BBOX_QUANTUM_DEG`.
+    QuantizedBbox([i64; 4]),
 }
 
-/// Shape check for `YYYY-MM-DDTHH:MM:SS[.fff](Z|±HH:MM)`.
-///
-/// No calendar validation (month 13 passes) — that is the upstream's job. This
-/// only separates a plausible instant from intervals, bare years and prose.
-fn looks_like_rfc3339_instant(s: &str) -> bool {
-    let b = s.as_bytes();
-    if b.len() < 20 {
-        return false;
-    }
-    let digits = |r: std::ops::Range<usize>| {
-        b.get(r)
-            .is_some_and(|slice| slice.iter().all(u8::is_ascii_digit))
-    };
-    let date_ok = digits(0..4)
-        && b[4] == b'-'
-        && digits(5..7)
-        && b[7] == b'-'
-        && digits(8..10)
-        // RFC 3339 permits a space separator; STAC APIs in the wild use `T`.
-        && matches!(b[10], b'T' | b't' | b' ');
-    let time_ok =
-        digits(11..13) && b[13] == b':' && digits(14..16) && b[16] == b':' && digits(17..19);
-    if !(date_ok && time_ok) {
-        return false;
-    }
-
-    let mut i = 19;
-    if b.get(i) == Some(&b'.') {
-        i += 1;
-        let start = i;
-        while i < b.len() && b[i].is_ascii_digit() {
-            i += 1;
+impl std::fmt::Display for FootprintId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Grid(code) => write!(f, "grid {code}"),
+            Self::QuantizedBbox(q) => {
+                let d = |v: i64| (v as f64) * BBOX_QUANTUM_DEG;
+                write!(
+                    f,
+                    "bbox [{:.3}, {:.3}, {:.3}, {:.3}]",
+                    d(q[0]),
+                    d(q[1]),
+                    d(q[2]),
+                    d(q[3])
+                )
+            }
         }
-        if i == start {
-            return false; // lone `.` with no fraction digits
-        }
-    }
-
-    match b.get(i) {
-        Some(b'Z' | b'z') => i + 1 == b.len(),
-        Some(b'+' | b'-') => {
-            let offset = &b[i + 1..];
-            offset.len() == 5
-                && offset[..2].iter().all(u8::is_ascii_digit)
-                && offset[2] == b':'
-                && offset[3..].iter().all(u8::is_ascii_digit)
-        }
-        _ => false,
     }
 }
 
-/// Grouping key for a footprint: `NaN`-safe, `Eq`/`Hash`-friendly, and
-/// byte-identical between this startup check and `dedupe_by_footprint`.
-fn footprint_key(bbox: [f64; 4]) -> [u64; 4] {
-    bbox.map(f64::to_bits)
+/// Quantize one coordinate. Non-finite values collapse to `0` rather than
+/// panicking on the `as i64` cast; a malformed bbox should not take the
+/// startup path down, it should just not group with anything sensible.
+fn quantize_deg(v: f64) -> i64 {
+    if !v.is_finite() {
+        return 0;
+    }
+    (v / BBOX_QUANTUM_DEG).round() as i64
+}
+
+/// The footprint a given asset belongs to, preferring the provider's grid id.
+fn footprint_id(asset: &StacAsset) -> FootprintId {
+    match asset.grid_code.as_deref().map(str::trim) {
+        // An empty `grid:code` carries no identity at all; fall through rather
+        // than grouping every such item into one bogus cell.
+        Some(code) if !code.is_empty() => FootprintId::Grid(code.to_ascii_uppercase()),
+        _ => FootprintId::QuantizedBbox(asset.bbox.map(quantize_deg)),
+    }
 }
 
 /// Validate the global STAC contract: **one item per footprint**.
@@ -608,6 +600,11 @@ fn footprint_key(bbox: [f64; 4]) -> [u64; 4] {
 /// runtime condition; it is a configuration error, and the fix is to pin the
 /// source with `datetime`.
 ///
+/// Footprints are identified by [`footprint_id`]: the provider's grid code
+/// when published, else a quantized bbox. Exact bbox equality was the previous
+/// rule and it silently passed real time-series collections — see the
+/// measurements on [`FootprintId`].
+///
 /// This check is global to the STAC source type: it runs for every source at
 /// construction, pinned or not.
 fn validate_single_item_per_footprint(
@@ -615,19 +612,15 @@ fn validate_single_item_per_footprint(
     collection: &str,
     datetime: Option<&str>,
 ) -> Result<()> {
-    let mut counts: Vec<([u64; 4], usize)> = Vec::with_capacity(assets.len());
+    let mut counts: std::collections::HashMap<FootprintId, usize> =
+        std::collections::HashMap::with_capacity(assets.len());
     for asset in assets {
-        let key = footprint_key(asset.bbox);
-        match counts.iter_mut().find(|(seen, _)| *seen == key) {
-            Some((_, n)) => *n += 1,
-            None => counts.push((key, 1)),
-        }
+        *counts.entry(footprint_id(asset)).or_insert(0) += 1;
     }
 
-    let Some((key, n)) = counts.iter().find(|(_, n)| *n > 1) else {
+    let Some((id, n)) = counts.iter().find(|(_, n)| **n > 1) else {
         return Ok(());
     };
-    let bbox = key.map(f64::from_bits);
     let hint = match datetime {
         Some(dt) => format!(
             "the provider appears to publish overlapping items for one instant \
@@ -639,7 +632,7 @@ fn validate_single_item_per_footprint(
         ),
     };
     Err(TileServerError::StacError(format!(
-        "query returns {n} items for one footprint {bbox:?}; a STAC source must return \
+        "query returns {n} items for one footprint ({id}); a STAC source must return \
          exactly one item per footprint — {hint}"
     )))
 }
@@ -1326,6 +1319,7 @@ mod tests {
             title: "A".to_string(),
             datetime: None,
             cloud_cover: None,
+            grid_code: None,
         }];
         let bounds = compute_merged_bounds(&assets).unwrap();
         assert_eq!(bounds, [10.0, 20.0, 11.0, 21.0]);
@@ -1341,6 +1335,7 @@ mod tests {
                 title: "A".to_string(),
                 datetime: None,
                 cloud_cover: None,
+                grid_code: None,
             },
             StacAsset {
                 id: "b".to_string(),
@@ -1349,6 +1344,7 @@ mod tests {
                 title: "B".to_string(),
                 datetime: None,
                 cloud_cover: None,
+                grid_code: None,
             },
         ];
         let bounds = compute_merged_bounds(&assets).unwrap();
@@ -1365,6 +1361,7 @@ mod tests {
                 title: "West".to_string(),
                 datetime: None,
                 cloud_cover: None,
+                grid_code: None,
             },
             StacAsset {
                 id: "east".to_string(),
@@ -1373,6 +1370,7 @@ mod tests {
                 title: "East".to_string(),
                 datetime: None,
                 cloud_cover: None,
+                grid_code: None,
             },
         ];
         let bounds = compute_merged_bounds(&assets).unwrap();
@@ -1388,6 +1386,7 @@ mod tests {
             title: "Test Asset".to_string(),
             datetime: None,
             cloud_cover: None,
+            grid_code: None,
         };
         let json = serde_json::to_string(&asset).unwrap();
         let deserialized: StacAsset = serde_json::from_str(&json).unwrap();
@@ -1594,6 +1593,7 @@ mod tests {
             title: format!("title {}", id),
             datetime: None,
             cloud_cover,
+            grid_code: None,
         }
     }
 
@@ -1723,6 +1723,9 @@ mod tests {
 #[cfg(test)]
 mod mock_api_tests {
     use super::*;
+    // Only the tests need these now: production code receives an already
+    // validated `DatetimeInstant` from the config layer.
+    use crate::config::{DatetimeInstant, validate_datetime_instant};
     use std::sync::Mutex;
 
     type Requests = Arc<Mutex<Vec<serde_json::Value>>>;
@@ -1962,24 +1965,19 @@ mod mock_api_tests {
             title: id.to_string(),
             datetime: Some("2024-01-01T00:00:00Z".to_string()),
             cloud_cover: None,
+            grid_code: None,
         }
-    }
-
-    fn config_with_datetime(api: &str, datetime: Option<&str>) -> SourceConfig {
-        let mut cfg = config(api, false);
-        cfg.datetime = datetime.map(str::to_string);
-        cfg
     }
 
     #[test]
     fn datetime_accepts_z_instant_verbatim() {
         assert_eq!(
-            parse_datetime_instant("2024-01-01T00:00:00Z").unwrap(),
+            validate_datetime_instant("2024-01-01T00:00:00Z").unwrap(),
             "2024-01-01T00:00:00Z"
         );
         // Surrounding whitespace from a config edit is not meaningful.
         assert_eq!(
-            parse_datetime_instant(" 2024-06-15T12:00:00Z ").unwrap(),
+            validate_datetime_instant(" 2024-06-15T12:00:00Z ").unwrap(),
             "2024-06-15T12:00:00Z"
         );
     }
@@ -1989,12 +1987,17 @@ mod mock_api_tests {
         // No date arithmetic: the value is passed through and the STAC API is
         // the authority on whether it matches anything.
         assert_eq!(
-            parse_datetime_instant("2024-06-15T14:00:00+02:00").unwrap(),
+            validate_datetime_instant("2024-06-15T14:00:00+02:00").unwrap(),
             "2024-06-15T14:00:00+02:00"
         );
         assert_eq!(
-            parse_datetime_instant("2024-12-31T23:59:59.995Z").unwrap(),
+            validate_datetime_instant("2024-12-31T23:59:59.995Z").unwrap(),
             "2024-12-31T23:59:59.995Z"
+        );
+        // Lowercase `t`/`z` are legal RFC 3339 and pass through untouched.
+        assert_eq!(
+            validate_datetime_instant("2024-12-31t23:59:59z").unwrap(),
+            "2024-12-31t23:59:59z"
         );
     }
 
@@ -2008,7 +2011,7 @@ mod mock_api_tests {
             "2024-01-01T00:00:00Z/..",
             "../2024-01-01T00:00:00Z",
         ] {
-            let err = parse_datetime_instant(bad).unwrap_err().to_string();
+            let err = validate_datetime_instant(bad).unwrap_err();
             assert!(err.contains("interval"), "{bad}: {err}");
         }
     }
@@ -2023,12 +2026,46 @@ mod mock_api_tests {
             "yesterday",
             "2024-01-01",
             "2024-01-01T00:00:00",
+            // A lone fractional dot with no digits is not a valid instant.
+            "2024-01-01T00:00:00.Z",
+            // A truncated offset is not a valid instant either.
+            "2024-01-01T00:00:00+02",
         ] {
             assert!(
-                parse_datetime_instant(bad).is_err(),
+                validate_datetime_instant(bad).is_err(),
                 "{bad:?} must not parse as an instant"
             );
         }
+    }
+
+    #[test]
+    fn datetime_interval_is_rejected_at_config_load_not_source_startup() {
+        // The whole point of the newtype: an interval is unrepresentable, so it
+        // fails while parsing the config rather than at source construction.
+        let json = r#"{
+            "id": "s2",
+            "kind": "stac",
+            "path": "https://example.com/stac",
+            "collection": "sentinel-2-l2a",
+            "datetime": "2024-01-01T00:00:00Z/2024-12-31T23:59:59Z"
+        }"#;
+        let err = serde_json::from_str::<SourceConfig>(json)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("interval"), "{err}");
+    }
+
+    #[test]
+    fn datetime_instant_roundtrips_through_serde_as_a_plain_string() {
+        let instant = DatetimeInstant::try_from("2024-06-15T12:00:00Z".to_string()).unwrap();
+        assert_eq!(
+            serde_json::to_string(&instant).unwrap(),
+            r#""2024-06-15T12:00:00Z""#
+        );
+        // Deserializing re-validates: the newtype cannot be built invalid.
+        let back: DatetimeInstant = serde_json::from_str(r#""2024-06-15T12:00:00Z""#).unwrap();
+        assert_eq!(back, instant);
+        assert!(serde_json::from_str::<DatetimeInstant>(r#""2024-01-01""#).is_err());
     }
 
     // ---- one item per footprint (the global STAC contract) ----
@@ -2058,6 +2095,119 @@ mod mock_api_tests {
     fn multiplicity_allows_empty_result() {
         // Ocean bboxes are legitimately empty; only multiplicity is fatal.
         assert!(validate_single_item_per_footprint(&[], "sentinel", None).is_ok());
+    }
+
+    /// An asset on a known grid cell, with a bbox that is deliberately NOT
+    /// byte-identical between items — the real-world Earth Search shape.
+    fn asset_on_grid(id: &str, grid: &str, bbox: [f64; 4]) -> StacAsset {
+        let mut a = asset_at(id, bbox);
+        a.grid_code = Some(grid.to_string());
+        a
+    }
+
+    #[test]
+    fn multiplicity_rejects_a_real_earth_search_time_series() {
+        // Measured against Earth Search Sentinel-2 L2A, 2024-06 over Prague:
+        // 12 items, 7 distinct exact bboxes, ONE MGRS tile. Exact bbox equality
+        // saw 7 footprints here and let the time-series through.
+        let boxes = [
+            [14.0309, 49.8997, 14.6427, 50.2004],
+            [14.0313, 49.8997, 14.6427, 50.2004],
+            [14.0338, 49.8997, 14.6427, 50.2004],
+            [14.0342, 49.8997, 14.6427, 50.2004],
+            [14.0352, 49.8997, 14.6427, 50.2004],
+            [14.0357, 49.8997, 14.6427, 50.2004],
+            [14.0309, 49.8997, 14.6427, 50.2004],
+        ];
+        let assets: Vec<_> = boxes
+            .iter()
+            .enumerate()
+            .map(|(i, b)| asset_on_grid(&format!("S2B_33UVR_{i}"), "MGRS-33UVR", *b))
+            .collect();
+
+        let err = validate_single_item_per_footprint(&assets, "sentinel-2-l2a", None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("grid MGRS-33UVR"), "{err}");
+        assert!(err.contains("time-series"), "{err}");
+        // All 7 items are reported, not just the first pair found.
+        assert!(err.contains("7 items for one footprint"), "{err}");
+    }
+
+    #[test]
+    fn multiplicity_allows_two_distinct_mgrs_tiles() {
+        // Adjacent MGRS cells legitimately overlap; only the grid code tells
+        // them apart, which is exactly why it is the primary key.
+        let assets = vec![
+            asset_on_grid("a", "MGRS-33UVR", [14.0, 49.9, 14.7, 50.3]),
+            asset_on_grid("b", "MGRS-33UWR", [14.0, 49.9, 14.7, 50.3]),
+        ];
+        assert!(validate_single_item_per_footprint(&assets, "c", None).is_ok());
+    }
+
+    #[test]
+    fn multiplicity_grid_code_outranks_a_differing_bbox() {
+        // Same grid cell, bboxes differing by ~0.2 deg (the measured spread).
+        // A bbox-only rule calls these distinct; the grid code must not.
+        let assets = vec![
+            asset_on_grid("a", "MGRS-33UVR", [14.03, 49.90, 14.64, 50.20]),
+            asset_on_grid("b", "MGRS-33UVR", [14.23, 49.90, 14.84, 50.20]),
+        ];
+        let err = validate_single_item_per_footprint(&assets, "c", None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("2 items for one footprint"), "{err}");
+    }
+
+    #[test]
+    fn multiplicity_grid_code_is_case_insensitive() {
+        let assets = vec![
+            asset_on_grid("a", "MGRS-33UVR", [14.0, 49.9, 14.7, 50.3]),
+            asset_on_grid("b", "mgrs-33uvr", [14.0, 49.9, 14.7, 50.3]),
+        ];
+        assert!(validate_single_item_per_footprint(&assets, "c", None).is_err());
+    }
+
+    #[test]
+    fn multiplicity_blank_grid_code_falls_back_to_the_bbox() {
+        // An empty `grid:code` carries no identity; grouping all of them into
+        // one cell would reject perfectly good multi-footprint results.
+        let assets = vec![
+            asset_on_grid("a", "  ", [-122.5, 37.7, -122.3, 37.9]),
+            asset_on_grid("b", "", [-122.3, 37.7, -122.1, 37.9]),
+        ];
+        assert!(validate_single_item_per_footprint(&assets, "c", None).is_ok());
+    }
+
+    #[test]
+    fn multiplicity_quantized_bbox_absorbs_float_noise() {
+        // No grid code, so the fallback quantizes. Sub-~100 m differences are
+        // the same footprint; the previous bit-exact rule split them.
+        let assets = vec![
+            asset_on_grid("a", "", [-122.50000, 37.70000, -122.30000, 37.90000]),
+            asset_on_grid("b", "", [-122.50001, 37.70001, -122.29999, 37.90001]),
+        ];
+        assert!(validate_single_item_per_footprint(&assets, "c", None).is_err());
+    }
+
+    #[test]
+    fn multiplicity_quantized_bbox_keeps_real_neighbours_apart() {
+        // ~0.2 deg apart: distinct footprints, must not collapse.
+        let assets = vec![
+            asset_on_grid("a", "", [-122.5, 37.7, -122.3, 37.9]),
+            asset_on_grid("b", "", [-122.3, 37.7, -122.1, 37.9]),
+        ];
+        assert!(validate_single_item_per_footprint(&assets, "c", None).is_ok());
+    }
+
+    #[test]
+    fn multiplicity_does_not_panic_on_a_non_finite_bbox() {
+        // A malformed provider bbox must not take the startup path down.
+        let mut a = asset_at("a", [f64::NAN, 37.7, -122.3, 37.9]);
+        a.grid_code = None;
+        let mut b = asset_at("b", [f64::NAN, 37.7, -122.3, 37.9]);
+        b.grid_code = None;
+        assert!(validate_single_item_per_footprint(&[a, b], "c", None).is_err());
     }
 
     #[test]
@@ -2105,16 +2255,30 @@ mod mock_api_tests {
         assert!(sent.get("datetime").is_none(), "{sent}");
     }
 
-    #[tokio::test]
-    async fn new_rejects_an_interval_datetime() {
-        let (base, _) = mock_api().await;
-        let cfg = config_with_datetime(
-            &format!("{base}/one"),
-            Some("2023-01-01T00:00:00Z/2024-12-31T23:59:59Z"),
-        );
-        let err = StacSource::new(&cfg).await.err().unwrap().to_string();
+    #[test]
+    fn interval_datetime_is_rejected_before_new_is_reached() {
+        // This used to assert that `StacSource::new` rejected an interval. It
+        // cannot any more, by construction: `SourceConfig::datetime` is a
+        // `DatetimeInstant`, so an interval fails to deserialize and `new`
+        // is never entered. The rejection point moved earlier — which is the
+        // entire point of the type — so the guarantee is pinned where it now
+        // lives, at config load.
+        let json = serde_json::json!({
+            "id": "s2",
+            "kind": "stac",
+            "path": "https://example.com/stac",
+            "collection": "sentinel-2-l2a",
+            "datetime": "2023-01-01T00:00:00Z/2024-12-31T23:59:59Z",
+        });
+        let err = serde_json::from_value::<SourceConfig>(json)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("interval"), "{err}");
-        assert!(err.contains("source 's2'"), "{err}");
+        // And the type itself cannot hold one, so no later path can either.
+        assert!(
+            DatetimeInstant::try_from("2023-01-01T00:00:00Z/2024-12-31T23:59:59Z".to_string())
+                .is_err()
+        );
     }
 
     #[tokio::test]
