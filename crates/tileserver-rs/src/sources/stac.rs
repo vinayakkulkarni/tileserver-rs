@@ -18,6 +18,11 @@ const COG_MIME_TYPE: &str = "image/tiff; application=geotiff; profile=cloud-opti
 /// MIME type prefix for standard GeoTIFF files.
 const GEOTIFF_MIME_TYPE: &str = "image/tiff";
 
+/// Attempts for a bbox search, including the first.
+const STAC_SEARCH_MAX_ATTEMPTS: u32 = 3;
+/// Base backoff between search attempts; doubles per retry.
+const STAC_SEARCH_BACKOFF_MS: u64 = 100;
+
 /// A discovered COG asset from a STAC catalog item.
 ///
 /// The priority metadata (`datetime`, `cloud_cover`) drives pixel-selection
@@ -247,6 +252,63 @@ pub async fn discover_assets(
     search_assets(api_url, &search_body, asset_role).await
 }
 
+/// POST `body` to `url`, retrying transient failures with exponential backoff.
+///
+/// A single tile request fans out to a remote STAC API. One 502/503/504 or a
+/// dropped connection there used to blank the tile for the whole cache TTL, so
+/// a transient upstream blip became a visible hole until expiry. Retrying
+/// absorbs that.
+///
+/// Only statuses that can plausibly succeed on a repeat are retried: a 4xx is
+/// returned immediately, since retrying it spends the caller's latency budget
+/// on a guaranteed-same answer.
+async fn send_search_with_retry(
+    client: &reqwest::Client,
+    url: &str,
+    body: &serde_json::Value,
+) -> Result<reqwest::Response> {
+    let mut attempt: u32 = 0;
+    loop {
+        attempt += 1;
+        match client.post(url).json(body).send().await {
+            Ok(response) => {
+                if !retryable_status(response.status()) || attempt >= STAC_SEARCH_MAX_ATTEMPTS {
+                    return Ok(response);
+                }
+                tracing::warn!(
+                    attempt,
+                    max = STAC_SEARCH_MAX_ATTEMPTS,
+                    status = %response.status(),
+                    "stac search returned a retryable status; backing off"
+                );
+            }
+            Err(e) => {
+                if attempt >= STAC_SEARCH_MAX_ATTEMPTS {
+                    return Err(TileServerError::StacError(format!(
+                        "stac api search failed after {attempt} attempts: {e}"
+                    )));
+                }
+                tracing::warn!(
+                    attempt,
+                    max = STAC_SEARCH_MAX_ATTEMPTS,
+                    error = %e,
+                    "stac api search failed; backing off"
+                );
+            }
+        }
+        let backoff = STAC_SEARCH_BACKOFF_MS.saturating_mul(1u64 << (attempt - 1).min(5));
+        tokio::time::sleep(std::time::Duration::from_millis(backoff)).await;
+    }
+}
+
+/// True for HTTP statuses worth retrying: timeouts, rate limits, and 5xx.
+#[must_use]
+fn retryable_status(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::REQUEST_TIMEOUT
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || status.is_server_error()
+}
+
 /// POST `body` to the API's `/search` and pick each item's COG asset.
 async fn search_assets(
     api_url: &str,
@@ -257,12 +319,7 @@ async fn search_assets(
         .user_agent("tileserver-rs/stac")
         .build()
         .map_err(|e| TileServerError::StacError(format!("failed to create HTTP client: {e}")))?;
-    let response = client
-        .post(build_search_url(api_url))
-        .json(body)
-        .send()
-        .await
-        .map_err(|e| TileServerError::StacError(format!("stac api search failed: {e}")))?;
+    let response = send_search_with_retry(&client, &build_search_url(api_url), body).await?;
     if !response.status().is_success() {
         return Err(TileServerError::StacError(format!(
             "stac api returned status {}",
@@ -591,7 +648,22 @@ async fn render_single_asset(
     let cfg = asset_cog_config(template, &asset.href);
 
     match CogSource::from_file(&cfg).await {
-        Ok(src) => src.get_tile(z, x, y).await,
+        Ok(src) => {
+            let tile = src.get_tile(z, x, y).await?;
+            // Same guard as the mosaic path: a fully-transparent render must
+            // not be cached as a real tile. Dropping it lets the next request
+            // retry instead of serving a hole until TTL expiry.
+            if let Some(ref t) = tile
+                && is_blank_png(&t.data)
+            {
+                tracing::debug!(
+                    asset_id = %asset.id,
+                    "single-asset render produced a fully-transparent tile; treating as no-tile"
+                );
+                return Ok(None);
+            }
+            Ok(tile)
+        }
         Err(e) => {
             tracing::warn!(
                 asset_id = %asset.id,
@@ -601,6 +673,18 @@ async fn render_single_asset(
             );
             Ok(None)
         }
+    }
+}
+
+/// True when every pixel of `data` (a PNG) is fully transparent.
+///
+/// Undecodable input is reported as *not* blank: a tile we cannot read is not
+/// evidence of an empty render, and suppressing it would hide real breakage.
+#[must_use]
+fn is_blank_png(data: &[u8]) -> bool {
+    match image::load_from_memory(data) {
+        Ok(img) => img.into_rgba8().pixels().all(|p| p[3] == 0),
+        Err(_) => false,
     }
 }
 
@@ -695,6 +779,15 @@ fn composite_rendered(
     let Some(finalised) = method.finalize() else {
         return Ok(None);
     };
+    // A fully-transparent composite means every contributor rendered blank
+    // (upstream blips, partial coverage). Returning it as a real tile would
+    // let the caller write a blank hole into the tile cache for the whole TTL,
+    // turning a transient upstream failure into a persistent visible gap.
+    // Treat it as "no tile" instead so the next request retries.
+    if finalised.is_fully_masked() {
+        tracing::debug!("mosaic composited to a fully-transparent tile; treating as no-tile");
+        return Ok(None);
+    }
     let png = crate::raster::encode::to_png(&finalised)
         .map_err(|e| TileServerError::StacError(format!("mosaic png encode failed: {e}")))?;
     Ok(Some(png))
@@ -759,6 +852,71 @@ mod tests {
         assert!(composite_rendered(method, rendered).unwrap().is_none());
         let method = crate::raster::mosaic::build(crate::config::PixelSelectionMethod::First);
         assert!(composite_rendered(method, Vec::new()).unwrap().is_none());
+    }
+
+    #[test]
+    fn composite_rendered_drops_a_fully_transparent_tile() {
+        // Every contributor is fully transparent, so the composite is too.
+        // This must surface as "no tile", not as a blank PNG: a blank tile
+        // would be cached and hold the hole for the whole TTL.
+        let method = crate::raster::mosaic::build(crate::config::PixelSelectionMethod::First);
+        let rendered = vec![
+            ("a".to_string(), png_2x2([0, 0, 0, 0])),
+            ("b".to_string(), png_2x2([0, 0, 0, 0])),
+        ];
+        assert!(
+            composite_rendered(method, rendered).unwrap().is_none(),
+            "a fully-transparent composite must not become a served tile"
+        );
+    }
+
+    #[test]
+    fn composite_rendered_keeps_a_tile_with_one_opaque_pixel() {
+        // The guard must trigger only on *fully* masked output. A tile with a
+        // single real pixel is legitimate and must still be served.
+        let method = crate::raster::mosaic::build(crate::config::PixelSelectionMethod::First);
+        let rendered = vec![("a".to_string(), png_2x2([10, 20, 30, 255]))];
+        assert!(
+            composite_rendered(method, rendered).unwrap().is_some(),
+            "a partially opaque tile must still be served"
+        );
+    }
+
+    #[test]
+    fn is_blank_png_detects_fully_transparent() {
+        assert!(is_blank_png(&png_2x2([0, 0, 0, 0])));
+    }
+
+    #[test]
+    fn is_blank_png_rejects_opaque_and_semi_transparent() {
+        assert!(!is_blank_png(&png_2x2([0, 0, 0, 255])));
+        assert!(!is_blank_png(&png_2x2([0, 0, 0, 1])));
+    }
+
+    #[test]
+    fn is_blank_png_treats_undecodable_as_not_blank() {
+        // Undecodable input is not evidence of an empty render; suppressing it
+        // would hide real breakage.
+        assert!(!is_blank_png(b"not a png"));
+        assert!(!is_blank_png(&[]));
+    }
+
+    #[test]
+    fn retryable_status_classification() {
+        // Transient upstream conditions are worth a retry.
+        assert!(retryable_status(reqwest::StatusCode::REQUEST_TIMEOUT));
+        assert!(retryable_status(reqwest::StatusCode::TOO_MANY_REQUESTS));
+        assert!(retryable_status(reqwest::StatusCode::BAD_GATEWAY));
+        assert!(retryable_status(reqwest::StatusCode::SERVICE_UNAVAILABLE));
+        assert!(retryable_status(reqwest::StatusCode::GATEWAY_TIMEOUT));
+        assert!(retryable_status(reqwest::StatusCode::INTERNAL_SERVER_ERROR));
+
+        // Client errors cannot succeed on a repeat; retrying only burns the
+        // request's latency budget.
+        assert!(!retryable_status(reqwest::StatusCode::BAD_REQUEST));
+        assert!(!retryable_status(reqwest::StatusCode::UNAUTHORIZED));
+        assert!(!retryable_status(reqwest::StatusCode::NOT_FOUND));
+        assert!(!retryable_status(reqwest::StatusCode::OK));
     }
 
     fn sample_item_json(item_id: &str, role: &str, mime: &str) -> serde_json::Value {
