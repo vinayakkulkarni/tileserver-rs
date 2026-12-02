@@ -222,7 +222,7 @@ impl StacSource {
         // match count; `0` disables the cap. See
         // [`SourceConfig::mosaic_max_assets`].
         if cfg.mosaic_max_assets > 0 && assets.len() > cfg.mosaic_max_assets {
-            let kept = rank_assets_for_tile(&assets, bbox, cfg.mosaic_max_assets);
+            let kept = select_assets_for_cap(&assets, bbox, cfg.mosaic_max_assets);
             tracing::debug!(
                 z,
                 x,
@@ -496,6 +496,20 @@ fn rank_assets_for_tile(assets: &[StacAsset], tile_bbox: [f64; 4], max: usize) -
     scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
     scored.into_iter().take(max).map(|(_, i)| i).collect()
+}
+
+/// Pick at most `max` assets by tile overlap, returned in **input order**.
+///
+/// `rank_assets_for_tile` decides *which* assets survive the cap, best overlap
+/// first. The composite must not inherit that order: with
+/// `pixel_selection = "first"` the order of the slice IS the paint priority, so
+/// handing back area-ranked assets would silently change which scene wins an
+/// overlap. Restoring input order keeps `first` behaving exactly as it did
+/// before the cap existed.
+fn select_assets_for_cap(assets: &[StacAsset], tile_bbox: [f64; 4], max: usize) -> Vec<usize> {
+    let mut kept = rank_assets_for_tile(assets, tile_bbox, max);
+    kept.sort_unstable();
+    kept
 }
 
 /// Area of the intersection of two WGS-84 bboxes, in square degrees.
@@ -1679,6 +1693,45 @@ mod tests {
             asset("b", [0.0, 0.0, 5.0, 5.0]),
         ];
         assert_eq!(rank_assets_for_tile(&assets, tile, 8).len(), 2);
+    }
+
+    #[test]
+    fn select_keeps_collection_order_not_area_order() {
+        // `rank_assets_for_tile` picks by area, but the composite must receive
+        // the survivors in the order the STAC API returned them: with
+        // `pixel_selection = "first"` that order decides which scene wins an
+        // overlap. Ranking by area only chooses WHO survives, not the paint
+        // order.
+        let tile = [0.0, 0.0, 10.0, 10.0];
+        let assets = vec![
+            asset("sliver", [0.0, 0.0, 1.0, 1.0]), // area 1,  index 0
+            asset("half", [0.0, 0.0, 5.0, 10.0]),  // area 50, index 1
+            asset("full", [0.0, 0.0, 10.0, 10.0]), // area 100, index 2
+        ];
+
+        // The ranker prefers `full`, then `half`.
+        assert_eq!(rank_assets_for_tile(&assets, tile, 2), vec![2, 1]);
+
+        // Selection drops `sliver` but yields `half` before `full`, matching
+        // input order rather than area order.
+        let kept = select_assets_for_cap(&assets, tile, 2);
+        assert_eq!(kept, vec![1, 2]);
+        assert_eq!(assets[kept[0]].id, "half");
+        assert_eq!(assets[kept[1]].id, "full");
+    }
+
+    #[test]
+    fn select_is_ascending_even_when_the_fallback_applies() {
+        // The no-intersection fallback returns the first `max` indices, which
+        // are already ascending; selection must preserve that.
+        let tile = [0.0, 0.0, 1.0, 1.0];
+        let assets = vec![
+            asset("a", [5.0, 5.0, 6.0, 6.0]),
+            asset("b", [7.0, 7.0, 8.0, 8.0]),
+            asset("c", [9.0, 9.0, 10.0, 10.0]),
+        ];
+        let kept = select_assets_for_cap(&assets, tile, 2);
+        assert_eq!(kept, vec![0, 1]);
     }
 }
 

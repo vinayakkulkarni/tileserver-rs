@@ -998,10 +998,18 @@ pub struct SourceConfig {
     /// reused, so a wide fan-out makes tail latency unpredictable and churns
     /// the budget.
     ///
-    /// Assets are chosen by overlap with the tile (then by the collection's
-    /// own ranking), so the cap keeps the most relevant contributors.
+    /// Assets are chosen by overlap with the tile, so the cap keeps the most
+    /// relevant contributors. Selection order is not paint order: the kept
+    /// assets are handed to the composite in the collection's own order, so
+    /// `pixel_selection = "first"` still resolves ties the way it did before.
     ///
-    /// Defaults to 8. Set to `0` for unlimited (previous behaviour).
+    /// Note that the cap ranks by overlap only. With `pixel_selection =
+    /// "lowest_cloud_cover"` a scene with poor overlap but the clearest pixels
+    /// can therefore be dropped; raise the cap if that matters.
+    ///
+    /// Defaults to `0` (uncapped), so upgrading never changes an existing
+    /// mosaic's output. `8` is a reasonable starting point if you want to
+    /// bound the fan-out.
     #[serde(default = "default_stac_mosaic_max_assets")]
     pub mosaic_max_assets: usize,
     /// Optional WGS-84 bounding box `[west, south, east, north]` used to scope
@@ -1163,7 +1171,9 @@ fn default_stac_max_items() -> usize {
 }
 
 fn default_stac_mosaic_max_assets() -> usize {
-    8
+    // Uncapped by default: enabling a cap by default would silently change the
+    // output of every existing STAC mosaic on upgrade.
+    0
 }
 
 #[cfg(feature = "dem")]
@@ -1973,12 +1983,12 @@ mod tests {
     // with `--no-default-features`.
     #[cfg(feature = "stac")]
     #[test]
-    fn mosaic_max_assets_defaults_to_eight_and_is_overridable() {
-        // Default: bounded fan-out, so a low-zoom tile does not open dozens of
-        // handles at once.
-        assert_eq!(default_stac_mosaic_max_assets(), 8);
+    fn mosaic_max_assets_defaults_to_uncapped_and_is_overridable() {
+        // Default: uncapped, so upgrading never changes an existing mosaic's
+        // output. A tile that composites 32 assets today still composites 32.
+        assert_eq!(default_stac_mosaic_max_assets(), 0);
 
-        // `0` is the documented escape hatch back to unlimited.
+        // `0` means unlimited, and is what an unset field resolves to.
         let toml = r#"
 [[sources]]
 id = "s"
@@ -1986,6 +1996,17 @@ name = "s"
 path = "x"
 type = "stac"
 mosaic_max_assets = 0
+"#;
+        let config: Config = toml::from_str(toml).unwrap();
+        assert_eq!(config.sources[0].mosaic_max_assets, 0);
+
+        // Omitted entirely: still uncapped.
+        let toml = r#"
+[[sources]]
+id = "s"
+name = "s"
+path = "x"
+type = "stac"
 "#;
         let config: Config = toml::from_str(toml).unwrap();
         assert_eq!(config.sources[0].mosaic_max_assets, 0);
