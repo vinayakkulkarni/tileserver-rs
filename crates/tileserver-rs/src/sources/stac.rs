@@ -476,12 +476,19 @@ pub fn tile_to_wgs84_bbox(z: u8, x: u32, y: u32) -> [f64; 4] {
 /// # Why pagination matters
 ///
 /// A STAC `/search` response is a **single page**: the API returns at most
-/// `limit` items plus a `links[rel="next"]` entry carrying a `token` that
-/// must be POSTed back to fetch the following page. Dense spatial-grid
-/// collections (e.g. many small per-tile COGs) routinely match far more
-/// items than one page holds — a low-zoom tile can intersect hundreds of
-/// them. Fetching only the first page renders a sparse scatter of footprints
-/// with transparent gaps that grow as the tile covers more items.
+/// `limit` items plus a `links[rel="next"]` entry describing how to fetch the
+/// following page. Dense spatial-grid collections (e.g. many small per-tile
+/// COGs) routinely match far more items than one page holds — a low-zoom tile
+/// can intersect hundreds of them. Fetching only the first page renders a
+/// sparse scatter of footprints with transparent gaps that grow as the tile
+/// covers more items.
+///
+/// The `next` link is followed as the spec defines it: a link carrying a
+/// `body` is POSTed back (merged onto the original request when `merge` is
+/// `true`), otherwise its `href` is requested with the link's `method` (GET by
+/// default). Catalogues spell the cursor differently — Earth Search puts it at
+/// `body.next` — and none of that matters here, because the whole link is
+/// treated as the next request rather than inspected for a particular key.
 ///
 /// This function therefore follows `next` links until either the collection
 /// is exhausted for this bbox or `max_total_items` is reached, whichever
@@ -509,24 +516,62 @@ pub async fn discover_assets_by_bbox(
     // Page size: at least 1, never more than the total cap.
     let page_size = max_items.max(1).min(max_total_items.max(1));
 
+    // The body of the first request. It is also the base a `merge: true` next
+    // link is merged onto, and the body resent for POST `next` links that
+    // carry an href but no body of their own.
+    let initial_body = serde_json::json!({
+        "collections": [collection],
+        "bbox": bbox,
+        "limit": page_size
+    });
+
     let mut assets: Vec<StacAsset> = Vec::new();
-    // `None` = first request (no token); `Some(token)` = follow `next`.
-    let mut next_token: Option<String> = None;
+    // `None` = first request; `Some(_)` = follow the previous `next` link.
+    let mut next: Option<NextPage> = None;
     let mut pages = 0usize;
+    // Guards against a `next` link that points back at a request already made
+    // (some APIs echo an unchanged link). Any real cursor changes the payload.
+    let mut seen: Vec<String> = Vec::new();
 
     loop {
-        let mut search_body = serde_json::json!({
-            "collections": [collection],
-            "bbox": bbox,
-            "limit": page_size
-        });
-        if let Some(token) = &next_token {
-            search_body["token"] = serde_json::Value::String(token.clone());
+        // Hard stop, so a malformed catalogue cannot spin forever even when
+        // every page looks distinct.
+        if pages >= MAX_PAGES {
+            tracing::warn!(
+                pages,
+                "stac pagination hit the page limit; using partial result set"
+            );
+            break;
         }
 
-        let response = client
-            .post(&search_url)
-            .json(&search_body)
+        let request = match &next {
+            None => client.post(&search_url).json(&initial_body),
+            Some(NextPage::Body { body, merge }) => {
+                let payload = if *merge {
+                    merge_bodies(&initial_body, body)
+                } else {
+                    body.clone()
+                };
+                client.post(&search_url).json(&payload)
+            }
+            Some(NextPage::Href { href, method }) => {
+                if *method == reqwest::Method::POST {
+                    // A POST `next` link with an href but no body still needs a
+                    // body: resend the search that produced it.
+                    client
+                        .request(method.clone(), href.as_str())
+                        .json(&initial_body)
+                } else {
+                    client.request(method.clone(), href.as_str())
+                }
+            }
+        }
+        .header(
+            reqwest::header::ACCEPT,
+            "application/geo+json, application/json",
+        );
+
+        let response = request
             .send()
             .await
             .map_err(|e| TileServerError::StacError(format!("stac bbox search failed: {e}")))?;
@@ -553,7 +598,13 @@ pub async fn discover_assets_by_bbox(
         })?;
 
         let page_assets = extract_assets_from_item_collection(&body, asset_role)?;
-        let page_len = page_assets.len();
+        // Compare the RAW feature count to the page size. Counting assets after
+        // the role filter makes a full page look short whenever some items lack
+        // the requested `asset_role`, which would stop paging early.
+        let raw_features = body
+            .get("features")
+            .and_then(|f| f.as_array())
+            .map_or(0, Vec::len);
         assets.extend(page_assets);
         pages += 1;
 
@@ -563,54 +614,121 @@ pub async fn discover_assets_by_bbox(
             break;
         }
         // A short page means the collection is exhausted for this bbox.
-        if page_len < page_size {
+        if raw_features < page_size {
             break;
         }
 
-        next_token = next_page_token(&body);
-        if next_token.is_none() {
+        let Some(upcoming) = next_page_request(&body) else {
+            break;
+        };
+        // Refuse to repeat a request already sent: a `next` link that loops
+        // back to the same href or body would otherwise never terminate.
+        let signature = upcoming.signature();
+        if seen.contains(&signature) {
+            tracing::debug!(pages, "stac pagination repeated a request; stopping");
             break;
         }
+        seen.push(signature);
+        next = Some(upcoming);
     }
 
     Ok(assets)
 }
 
-/// Extract the pagination token from a STAC `/search` response.
+/// Upper bound on pages followed per tile, so a misbehaving catalogue cannot
+/// keep one request alive indefinitely.
+const MAX_PAGES: usize = 32;
+
+/// How to fetch the page after the one just received.
 ///
-/// STAC APIs signal more results with a `links` entry whose `rel` is `next`.
-/// Two shapes are in the wild:
-/// - a `token` in the link's `body` (POST-based paging — the openEO/VITO API),
-/// - a `token` query parameter on the link's `href` (GET-based paging).
+/// The STAC API spec models continuation as a link: the client either POSTs the
+/// link's `body` (`merge: true` joins it onto the original request, `false`
+/// replaces it) or follows `href` with `method` (GET by default).
+#[derive(Debug)]
+enum NextPage {
+    /// POST this body back to the catalog's `/search`.
+    Body {
+        body: serde_json::Value,
+        merge: bool,
+    },
+    /// Follow `href` with `method`.
+    Href {
+        href: String,
+        method: reqwest::Method,
+    },
+}
+
+impl NextPage {
+    /// Stable identity of the request this page would produce, used to detect
+    /// a `next` link that points back at a page already fetched.
+    fn signature(&self) -> String {
+        match self {
+            Self::Body { body, merge } => {
+                format!(
+                    "body:{merge}:{}",
+                    serde_json::to_string(body).unwrap_or_default()
+                )
+            }
+            Self::Href { href, method } => format!("href:{method}:{href}"),
+        }
+    }
+}
+
+/// Read the `next` link of a STAC response as a followable request.
 ///
-/// Returns `None` when there is no `next` link or no token can be recovered.
-#[must_use]
-fn next_page_token(body: &serde_json::Value) -> Option<String> {
+/// Handles both shapes seen in the wild: a link carrying a `body` (Earth Search
+/// sends the whole next search with its cursor under `body.next`), and a link
+/// carrying only an `href` (and optionally a `method`) to follow.
+///
+/// Returns `None` when there is no `next` link, or when the link cannot be
+/// turned into a request — a bare href-less, body-less link would otherwise
+/// stop the loop only by accident.
+fn next_page_request(body: &serde_json::Value) -> Option<NextPage> {
     let links = body.get("links")?.as_array()?;
     let next = links
         .iter()
         .find(|l| l.get("rel").and_then(|r| r.as_str()) == Some("next"))?;
 
-    // Shape 1: token in the link body (POST paging).
-    if let Some(token) = next
-        .get("body")
-        .and_then(|b| b.get("token"))
-        .and_then(|t| t.as_str())
-    {
-        return Some(token.to_string());
+    // Shape 1: the link carries the whole next request body.
+    if let Some(payload) = next.get("body").filter(|b| b.is_object()) {
+        return Some(NextPage::Body {
+            body: payload.clone(),
+            merge: next
+                .get("merge")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+        });
     }
 
-    // Shape 2: token as a query parameter on the href (GET paging).
+    // Shape 2: the link carries an href (and possibly a method) to follow.
     let href = next.get("href").and_then(|h| h.as_str())?;
-    let query = href.split_once('?')?.1;
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=')
-            && k == "token"
-        {
-            return Some(v.to_string());
+    if href.is_empty() {
+        return None;
+    }
+    let method = next
+        .get("method")
+        .and_then(|m| m.as_str())
+        .and_then(|m| reqwest::Method::from_bytes(m.to_ascii_uppercase().as_bytes()).ok())
+        .unwrap_or(reqwest::Method::GET);
+    Some(NextPage::Href {
+        href: href.to_string(),
+        method,
+    })
+}
+
+/// Shallow-merge `overrides` onto `base`, returning a new object.
+///
+/// A STAC `next` link with `merge: true` means "keep the original request and
+/// change only what this body names". Top-level keys in `overrides` win; keys
+/// only in `base` are kept.
+fn merge_bodies(base: &serde_json::Value, overrides: &serde_json::Value) -> serde_json::Value {
+    let mut merged = base.clone();
+    if let (Some(target), Some(src)) = (merged.as_object_mut(), overrides.as_object()) {
+        for (k, v) in src {
+            target.insert(k.clone(), v.clone());
         }
     }
-    None
+    merged
 }
 
 // `to_gdal_cog_path` lives in the non-feature-gated `sources` module so that
@@ -1701,13 +1819,26 @@ mod mock_api_tests {
                     let r = pages.clone();
                     async move {
                         r.lock().unwrap().push(body.0.clone());
-                        let token = body.0.get("token").and_then(|t| t.as_str());
-                        match token {
-                            // Page one advertises a continuation in the link body.
+                        // Earth Search sends the whole next search in the link
+                        // body, with its cursor under `next` (not `token`).
+                        let cursor = body.0.get("next").and_then(|t| t.as_str());
+                        match cursor {
+                            // Page one advertises a `body.next` continuation.
                             None => Json(serde_json::json!({
                                 "type": "FeatureCollection",
                                 "features": [item("a", 1.0), item("b", 2.0)],
-                                "links": [{ "rel": "next", "href": "https://stac.example.org/search", "body": { "token": "page2" } }]
+                                "links": [{
+                                    "rel": "next",
+                                    "method": "POST",
+                                    "merge": false,
+                                    "href": "https://stac.example.org/search",
+                                    "body": {
+                                        "collections": ["sentinel"],
+                                        "bbox": [0.0, 0.0, 0.0, 0.0],
+                                        "limit": 2,
+                                        "next": "page2"
+                                    }
+                                }]
                             })),
                             // Page two is the last page: no `next` link.
                             Some("page2") => Json(serde_json::json!({
@@ -1728,13 +1859,24 @@ mod mock_api_tests {
                     let r = fail2.clone();
                     async move {
                         r.lock().unwrap().push(body.0.clone());
-                        if body.0.get("token").is_some() {
+                        if body.0.get("next").is_some() {
                             StatusCode::INTERNAL_SERVER_ERROR.into_response()
                         } else {
                             Json(serde_json::json!({
                                 "type": "FeatureCollection",
                                 "features": [item("a", 1.0), item("b", 2.0)],
-                                "links": [{ "rel": "next", "href": "https://stac.example.org/search", "body": { "token": "page2" } }]
+                                "links": [{
+                                    "rel": "next",
+                                    "method": "POST",
+                                    "merge": false,
+                                    "href": "https://stac.example.org/search",
+                                    "body": {
+                                        "collections": ["sentinel"],
+                                        "bbox": [0.0, 0.0, 0.0, 0.0],
+                                        "limit": 2,
+                                        "next": "page2"
+                                    }
+                                }]
                             }))
                             .into_response()
                         }
@@ -1886,11 +2028,12 @@ mod mock_api_tests {
         );
     }
 
-    // ---- Pagination token extraction (dynamic STAC mosaic) ----
+    // ---- `next` link parsing (dynamic STAC mosaic pagination) ----
 
-    /// A STAC `/search` response with a POST-paging `next` link whose
-    /// `body` carries the continuation token (the openEO/VITO shape).
-    fn collection_with_next_body_token(token: &str) -> serde_json::Value {
+    /// Snapshots the `next` shape served by Earth Search
+    /// (`https://earth-search.aws.element84.com/v1`): the link body carries the
+    /// whole next search, with its cursor under `next` — not `token`.
+    fn earth_search_next_link(cursor: &str) -> serde_json::Value {
         serde_json::json!({
             "type": "FeatureCollection",
             "features": [],
@@ -1898,56 +2041,128 @@ mod mock_api_tests {
                 {
                     "rel": "next",
                     "method": "POST",
-                    "href": "https://stac.example.org/search",
-                    "body": { "token": token }
+                    "merge": false,
+                    "href": "https://earth-search.aws.element84.com/v1/search",
+                    "body": {
+                        "collections": ["sentinel-2-l2a"],
+                        "bbox": [-122.5, 37.7, -122.3, 37.9],
+                        "limit": 25,
+                        "next": cursor
+                    }
                 },
-                { "rel": "root", "href": "https://stac.example.org/" }
+                { "rel": "root", "href": "https://earth-search.aws.element84.com/v1/" }
             ]
         })
     }
 
     #[test]
-    fn test_next_page_token_from_link_body() {
-        let body = collection_with_next_body_token("abc123");
-        assert_eq!(next_page_token(&body).as_deref(), Some("abc123"));
+    fn next_page_request_reads_earth_search_body_cursor() {
+        // The regression this PR exists for: the cursor key is `next`, so a
+        // reader that only looks for `body.token` stops after page one.
+        let body = earth_search_next_link("abc123");
+        match next_page_request(&body).expect("a body-carrying next link") {
+            NextPage::Body { body, merge } => {
+                assert_eq!(body.get("next").and_then(|v| v.as_str()), Some("abc123"));
+                assert!(body.get("collections").is_some(), "whole request is resent");
+                assert!(!merge, "`merge: false` replaces the body");
+            }
+            other => panic!("expected a body next link, got {other:?}"),
+        }
     }
 
     #[test]
-    fn test_next_page_token_from_href_query() {
+    fn next_page_request_reads_merge_flag() {
         let body = serde_json::json!({
             "type": "FeatureCollection",
             "features": [],
-            "links": [{ "rel": "next", "href": "https://stac.example.org/search?limit=10&token=xyz789" }]
+            "links": [{
+                "rel": "next",
+                "method": "POST",
+                "merge": true,
+                "href": "https://stac.example.org/search",
+                "body": { "next": "cursor-2" }
+            }]
         });
-        assert_eq!(next_page_token(&body).as_deref(), Some("xyz789"));
+        match next_page_request(&body).expect("a next link") {
+            NextPage::Body { merge, .. } => assert!(merge, "`merge: true` joins onto the original"),
+            other => panic!("expected a body next link, got {other:?}"),
+        }
     }
 
     #[test]
-    fn test_next_page_token_absent_when_no_next_link() {
+    fn next_page_request_follows_bare_href_with_method() {
+        let body = serde_json::json!({
+            "type": "FeatureCollection",
+            "features": [],
+            "links": [{ "rel": "next", "method": "GET", "href": "https://stac.example.org/search?next=zzz" }]
+        });
+        match next_page_request(&body).expect("an href next link") {
+            NextPage::Href { href, method } => {
+                assert_eq!(href, "https://stac.example.org/search?next=zzz");
+                assert_eq!(method, reqwest::Method::GET);
+            }
+            other => panic!("expected an href next link, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn next_page_request_defaults_method_to_get() {
+        let body = serde_json::json!({
+            "type": "FeatureCollection",
+            "features": [],
+            "links": [{ "rel": "next", "href": "https://stac.example.org/search?next=zzz" }]
+        });
+        match next_page_request(&body).expect("an href next link") {
+            NextPage::Href { method, .. } => assert_eq!(method, reqwest::Method::GET),
+            other => panic!("expected an href next link, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn next_page_request_is_none_without_a_next_link() {
         let body = serde_json::json!({
             "type": "FeatureCollection",
             "features": [],
             "links": [{ "rel": "self", "href": "https://stac.example.org/search" }]
         });
-        assert_eq!(next_page_token(&body), None);
+        assert!(next_page_request(&body).is_none());
     }
 
     #[test]
-    fn test_next_page_token_absent_when_no_links() {
+    fn next_page_request_is_none_when_links_are_absent() {
         let body = serde_json::json!({ "type": "FeatureCollection", "features": [] });
-        assert_eq!(next_page_token(&body), None);
+        assert!(next_page_request(&body).is_none());
     }
 
     #[test]
-    fn test_next_page_token_next_link_without_token() {
-        // A `next` link with neither a body token nor a token query param
-        // must not yield a token (would otherwise loop forever).
+    fn next_page_request_is_none_for_bodyless_hrefless_link() {
+        // Neither a body nor an href: nothing to follow, and returning
+        // something here would loop forever.
         let body = serde_json::json!({
             "type": "FeatureCollection",
             "features": [],
-            "links": [{ "rel": "next", "href": "https://stac.example.org/search" }]
+            "links": [{ "rel": "next" }]
         });
-        assert_eq!(next_page_token(&body), None);
+        assert!(next_page_request(&body).is_none());
+    }
+
+    #[test]
+    fn merge_bodies_keeps_base_keys_and_overrides_named_ones() {
+        let base = serde_json::json!({
+            "collections": ["c"], "bbox": [0, 0, 1, 1], "limit": 25
+        });
+        let overrides = serde_json::json!({ "next": "cursor-2" });
+        let merged = merge_bodies(&base, &overrides);
+        assert_eq!(merged["collections"], serde_json::json!(["c"]));
+        assert_eq!(merged["limit"], serde_json::json!(25));
+        assert_eq!(merged["next"], serde_json::json!("cursor-2"));
+
+        // A key present in both: the override wins.
+        let overrides = serde_json::json!({ "limit": 50 });
+        assert_eq!(
+            merge_bodies(&base, &overrides)["limit"],
+            serde_json::json!(50)
+        );
     }
 
     #[test]
@@ -1997,14 +2212,14 @@ max_total_items = 200
         let ids: Vec<&str> = assets.iter().map(|a| a.id.as_str()).collect();
         assert_eq!(ids, vec!["a", "b", "c", "d"]);
 
-        // Two requests, and the second one carries the continuation token.
+        // Two requests, and the second carries the continuation cursor.
         let sent = requests.lock().unwrap().clone();
         assert_eq!(sent.len(), 2, "one request per page");
         assert!(
-            sent[0].get("token").is_none(),
-            "the first request must not send a token"
+            sent[0].get("next").is_none(),
+            "the first request must not send a cursor"
         );
-        assert_eq!(sent[1]["token"], serde_json::json!("page2"));
+        assert_eq!(sent[1]["next"], serde_json::json!("page2"));
         assert_eq!(
             sent[0]["limit"],
             serde_json::json!(2),
