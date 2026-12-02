@@ -26,7 +26,7 @@ export default defineNuxtConfig({
     '@nuxt/fonts',
     '@nuxtjs/color-mode',
     'motion-v/nuxt',
-    '@comark/nuxt',
+    '@comark/vue',
     '@nuxt/scripts',
     '@openpanel/nuxt',
   ],
