@@ -144,7 +144,7 @@ mlt = ["mlt-core", "dep:prost", "geo-types"]
 cel = ["dep:cel"]
 geoparquet = ["dep:parquet", "dep:arrow-array", "dep:arrow-schema", "dep:arrow-cast", "dep:geo", "dep:prost"]
 duckdb = ["dep:duckdb", "dep:prost"]
-stac = ["raster", "dep:stac"]
+stac = ["raster", "dep:stac", "url"]
 dem = ["raster"]
 # MCP server (stdio + Streamable HTTP). Opt-in to keep default builds slim
 # and avoid pulling rmcp into every `cargo build` invocation. The `subtle`

@@ -338,14 +338,6 @@ pub fn extract_assets_from_item_collection(
     Ok(assets)
 }
 
-/// Extract a single COG asset from a typed [`stac::Item`], first by
-/// `asset_role`, then by COG/GeoTIFF MIME type.
-///
-/// Populates priority metadata (`datetime`, `cloud_cover`) from the
-/// item's `properties` map when the corresponding STAC fields are
-/// present.  Missing fields are preserved as `None` so mosaic methods
-/// that depend on them can degrade gracefully (e.g.
-/// `lowest_cloud_cover` treats `None` as worst cloud cover).
 /// Canonicalise an S3 asset href to a single host form.
 ///
 /// The same object is frequently reachable under two equivalent S3 URL
@@ -367,11 +359,16 @@ pub fn extract_assets_from_item_collection(
 /// non-S3 hosts — is returned unchanged, so this is a no-op for catalogues
 /// that already use one consistent form.
 #[must_use]
-pub fn canonicalize_asset_href(href: &str) -> String {
-    let Some(rest) = href.strip_prefix("https://") else {
+pub(crate) fn canonicalize_asset_href(href: &str) -> String {
+    // `Url` handles the scheme, host case, port and user info, so the checks
+    // below only have to reason about the parts this rewrite cares about.
+    let Ok(url) = url::Url::parse(href) else {
         return href.to_string();
     };
-    let Some((host, path)) = rest.split_once('/') else {
+    if url.scheme() != "https" {
+        return href.to_string();
+    }
+    let Some(host) = url.host_str() else {
         return href.to_string();
     };
     // Only `s3.amazonaws.com` / `s3.<region>.amazonaws.com` are path-style hosts.
@@ -383,6 +380,7 @@ pub fn canonicalize_asset_href(href: &str) -> String {
     // Split the first path segment (the bucket) from the object key. An empty
     // bucket or key means the URL is not a well-formed path-style S3 URL, so
     // leave it untouched rather than mangling it.
+    let path = url.path().trim_start_matches('/');
     let Some((bucket, key)) = path.split_once('/') else {
         return href.to_string();
     };
@@ -393,9 +391,28 @@ pub fn canonicalize_asset_href(href: &str) -> String {
     // For the region-less `s3.amazonaws.com`, keep it region-less:
     // `<bucket>.s3.amazonaws.com`.
     let suffix = host.strip_prefix("s3.").unwrap_or(host);
-    format!("https://{bucket}.s3.{suffix}/{key}")
+    let mut out = format!("https://{bucket}.s3.{suffix}/{key}");
+    // `url.path()` drops the query and fragment, so re-attach them: a signed
+    // or versioned URL must keep them or the rewrite would corrupt it.
+    if let Some(query) = url.query() {
+        out.push('?');
+        out.push_str(query);
+    }
+    if let Some(fragment) = url.fragment() {
+        out.push('#');
+        out.push_str(fragment);
+    }
+    out
 }
 
+/// Extract a single COG asset from a typed [`stac::Item`], first by
+/// `asset_role`, then by COG/GeoTIFF MIME type.
+///
+/// Populates priority metadata (`datetime`, `cloud_cover`) from the
+/// item's `properties` map when the corresponding STAC fields are
+/// present.  Missing fields are preserved as `None` so mosaic methods
+/// that depend on them can degrade gracefully (e.g.
+/// `lowest_cloud_cover` treats `None` as worst cloud cover).
 #[must_use]
 pub fn extract_cog_asset_from_item(item: &stac::Item, asset_role: &str) -> Option<StacAsset> {
     let bbox = item.bbox.as_ref().map(bbox_to_2d)?;
@@ -991,6 +1008,23 @@ mod tests {
         ] {
             assert_eq!(canonicalize_asset_href(href), href, "unchanged: {href}");
         }
+    }
+
+    #[test]
+    fn test_canonicalize_asset_href_preserves_query_and_fragment() {
+        // A versioned URL must survive the rewrite intact: the query is part of
+        // the object's identity, so dropping it would address the wrong object.
+        // `Url::path()` excludes both, so this guards the re-attachment.
+        assert_eq!(
+            canonicalize_asset_href(
+                "https://s3.us-west-2.amazonaws.com/bucket/key.tif?versionId=v1&partNumber=2"
+            ),
+            "https://bucket.s3.us-west-2.amazonaws.com/key.tif?versionId=v1&partNumber=2"
+        );
+        assert_eq!(
+            canonicalize_asset_href("https://s3.us-west-2.amazonaws.com/bucket/key.tif#frag"),
+            "https://bucket.s3.us-west-2.amazonaws.com/key.tif#frag"
+        );
     }
 
     #[test]
