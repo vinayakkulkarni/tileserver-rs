@@ -679,58 +679,21 @@ fn composite_rendered(
     mut method: Box<dyn crate::raster::mosaic::MosaicMethod>,
     rendered: Vec<(String, bytes::Bytes)>,
 ) -> Result<Option<Vec<u8>>> {
-    // Pass 1: decode every layer, preserving priority order.
+    // One layer at a time, in priority order.
     //
-    // Decoding up front (instead of streaming one asset at a time into the
-    // method) is what makes the edge repair composite-aware: the union of all
-    // assets' validity must be known before any asset's edge is grown. Cost is
-    // bounded by `mosaic_max_assets` and a 256x256 RGBA f32 layer is ~1 MiB, so
-    // the worst case here is tens of MiB — well inside the render budget.
-    let mut layers: Vec<(String, crate::raster::RasterImage)> = Vec::with_capacity(rendered.len());
+    // Streaming (rather than decoding every layer first) is what keeps peak
+    // memory flat: each 256x256 RGBA f32 layer is ~1 MiB, and `first` can stop
+    // as soon as the canvas is fully opaque. Decoding up front made memory grow
+    // with the asset count (~100 MiB at 64 assets, from 34 MiB) and cost ~50%
+    // more time, because the early exit no longer saved any decode work.
     for (asset_id, data) in rendered {
-        match crate::raster::decode::from_bytes(&data) {
-            Ok(raster) => layers.push((asset_id, raster)),
+        let raster = match crate::raster::decode::from_bytes(&data) {
+            Ok(raster) => raster,
             Err(e) => {
                 tracing::warn!(asset_id = %asset_id, error = %e, "mosaic: failed to decode");
+                continue;
             }
-        }
-    }
-    let Some((_, first)) = layers.first() else {
-        return Ok(None);
-    };
-    let (height, width) = (first.height(), first.width());
-    let covered = {
-        let refs: Vec<&crate::raster::RasterImage> = layers.iter().map(|(_, r)| r).collect();
-        crate::raster::mosaic::union_opaque_mask(&refs, height, width)
-    };
-
-    // Pass 2: repair and composite in priority order.
-    for (asset_id, mut raster) in layers {
-        // Sub-pixel edge repair, per asset, before compositing — restricted to
-        // ground that NO asset covers.
-        //
-        // A rotated-grid COG (e.g. a UTM supercell) marks the fractional-pixel
-        // coverage at its footprint edge as nodata. Two neighbours meeting at a
-        // zone boundary do so on nearly the same output column with opposite
-        // sub-pixel phase, so their union leaves a 1-2 px transparent slot that
-        // neither fills. Restoring one pixel of each asset's edge from its own
-        // opaque inward neighbour lets both contribute the sliver they really
-        // cover, closing the slot at its source. Measured 2026-11-27: the slot's
-        // ground width shrinks 16x with zoom while its pixel width stays ~3 px,
-        // which is why this is a pixel-domain repair and not a data gap.
-        //
-        // `covered` is the composite-aware guard: a pixel any asset really
-        // covers is skipped, so a copied edge value can never replace another
-        // neighbour's real data (which under `first` it would otherwise beat).
-        // NOTE: this fixes the overlap-zone case only. Real nodata *inside* one
-        // asset — cloud holes, coastlines — still erodes by one pixel, because
-        // a 1-px seam slot and a 1-px interior void are indistinguishable from
-        // the mask alone. See `raster::mosaic::edge` for why that is not
-        // reachable from here.
-        let repaired = crate::raster::mosaic::dilate_masked_edges(&mut raster, &covered);
-        if repaired > 0 {
-            tracing::debug!(asset_id = %asset_id, pixels = repaired, "mosaic: dilated masked edge");
-        }
+        };
         method.feed(raster);
         if method.is_done() {
             break;
@@ -739,8 +702,35 @@ fn composite_rendered(
     let Some(mut finalised) = method.finalize() else {
         return Ok(None);
     };
-    // Post-composite safety net: seal any 1-px hole that survived the per-asset
-    // pass (a slot that straddles slightly more than one column). A 1-px
+
+    // Sub-pixel seam repair, once, on the composite.
+    //
+    // A rotated-grid COG (a UTM supercell) marks the fractional-pixel coverage
+    // at its footprint edge as nodata. Two neighbours meeting at a zone
+    // boundary do so on nearly the same output column with opposite sub-pixel
+    // phase, so their union leaves a 1-3 px transparent slot neither fills.
+    // Measured 2026-11-27: the slot's ground width shrinks 16x with zoom while
+    // its pixel width stays ~3 px, which is why this is a pixel-domain repair
+    // and not a data gap.
+    //
+    // Running it here rather than per asset is equivalent and strictly
+    // cheaper. The composite's opacity mask IS the union mask — a pixel is
+    // opaque exactly when some asset painted it — so "fill only ground no
+    // asset covers" needs no precomputed union: every masked pixel here is
+    // uncovered ground by definition. A copied value therefore still cannot
+    // replace another neighbour's real data (which under `first` it would
+    // otherwise beat).
+    //
+    // Order matters: grow first, then seal. A 2 px slot is closed by one pixel
+    // of growth from each side; a 3 px slot leaves a single masked column that
+    // `close_holes_1px` then bridges, since it has opaque pixels on both sides.
+    // Reversing the two would test `close` against the ungrown mask, where a
+    // multi-pixel slot has no 1-px hole to find.
+    let repaired = crate::raster::mosaic::dilate_uncovered_into(&mut finalised);
+    if repaired > 0 {
+        tracing::debug!(pixels = repaired, "mosaic: filled uncovered seam pixels");
+    }
+    // Safety net: seal any 1-px hole that survived the growth pass. A 1-px
     // morphological close cannot bridge anything wider, so real voids, cloud
     // gaps and coastlines are untouched.
     let sealed = crate::raster::mosaic::close_holes_1px(&mut finalised);
