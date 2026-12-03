@@ -138,11 +138,20 @@ impl StacSource {
         )
         .await?;
 
-        // Global STAC contract: a source's query must return exactly one item
-        // per footprint. More than one is what a time-series collection looks
-        // like — the fix is to pin it with `datetime`, so say that.
-        validate_single_item_per_footprint(&assets, collection, datetime.as_deref())
-            .map_err(|e| TileServerError::StacError(format!("source '{}': {e}", config.id)))?;
+        // One item per footprint. Duplicates are fatal only for a *pinned*
+        // source, where the user has asserted "one item for this instant" and
+        // the provider disagrees. On an unpinned source it is a warning: a
+        // shared config that has always started must keep starting, and many
+        // real collections legitimately return several items per footprint.
+        // See `validate_single_item_per_footprint`.
+        match validate_single_item_per_footprint(&assets, collection, datetime.as_deref())
+            .map_err(|e| TileServerError::StacError(format!("source '{}': {e}", config.id)))?
+        {
+            FootprintReport::Clean => {}
+            FootprintReport::Duplicates { message } => {
+                tracing::warn!(source = %config.id, "{message}");
+            }
+        }
 
         if assets.is_empty() {
             // A pinned source that matches nothing is a configuration smell:
@@ -590,28 +599,52 @@ fn footprint_id(asset: &StacAsset) -> FootprintId {
     }
 }
 
-/// Validate the global STAC contract: **one item per footprint**.
+/// Outcome of the one-item-per-footprint check.
+enum FootprintReport {
+    /// The query returns at most one item per footprint.
+    Clean,
+    /// Duplicates were found on an **unpinned** source. Not fatal — the caller
+    /// logs this and the source keeps running.
+    Duplicates { message: String },
+}
+
+/// Check the one-item-per-footprint rule.
 ///
 /// Multiple items sharing a footprint is what a time-series collection looks
 /// like (one item per timestep per place). Rendering it unpinned means serving
 /// an arbitrary subset of timesteps — bounded by the per-tile asset cap, so one
 /// place can starve its neighbours (the classic gap: a whole tile edge missing
-/// because one footprint's history filled the cap). That is not a recoverable
-/// runtime condition; it is a configuration error, and the fix is to pin the
-/// source with `datetime`.
+/// because one footprint's history filled the cap).
+///
+/// Whether that is an error depends on what the source claims:
+///
+/// - **Pinned** (`datetime` set): the user asserts one item exists for that
+///   instant. More than one per footprint means the provider disagrees with the
+///   configuration, and there is no correct way to serve it — an error.
+/// - **Unpinned** (no `datetime`): the source has made no such claim. Time
+///   series collections legitimately return several items per footprint, and
+///   failing here would stop existing configs from booting. A warning, so the
+///   operator can see it and pin the source if that is what they meant.
+///
+/// This distinction is not hypothetical: `data/configs/dev-postgres.toml`'s
+/// `sentinel2` source (no `datetime`, `max_items = 25`, bbox over Europe)
+/// returns 25 Earth Search items across 17 MGRS tiles, and a hard failure
+/// would stop the server at startup.
 ///
 /// Footprints are identified by [`footprint_id`]: the provider's grid code
 /// when published, else a quantized bbox. Exact bbox equality was the previous
 /// rule and it silently passed real time-series collections — see the
 /// measurements on [`FootprintId`].
 ///
-/// This check is global to the STAC source type: it runs for every source at
-/// construction, pinned or not.
+/// # Errors
+///
+/// Returns [`TileServerError::StacError`] only when the source is pinned and
+/// duplicates were found.
 fn validate_single_item_per_footprint(
     assets: &[StacAsset],
     collection: &str,
     datetime: Option<&str>,
-) -> Result<()> {
+) -> Result<FootprintReport> {
     let mut counts: std::collections::HashMap<FootprintId, usize> =
         std::collections::HashMap::with_capacity(assets.len());
     for asset in assets {
@@ -619,21 +652,25 @@ fn validate_single_item_per_footprint(
     }
 
     let Some((id, n)) = counts.iter().find(|(_, n)| **n > 1) else {
-        return Ok(());
+        return Ok(FootprintReport::Clean);
     };
-    let hint = match datetime {
-        Some(dt) => format!(
-            "the provider appears to publish overlapping items for one instant \
-             (collection '{collection}', datetime={dt})"
-        ),
-        None => format!(
-            "multiple items per footprint hint at a time-series collection \
-             (collection '{collection}'): set `datetime` to an instant to pin it"
-        ),
+
+    let Some(dt) = datetime else {
+        // Unpinned: report, do not reject. Naming the count and the footprint
+        // is what makes the warning actionable.
+        return Ok(FootprintReport::Duplicates {
+            message: format!(
+                "query returns {n} items for one footprint ({id}); this looks like a \
+                 time-series collection (collection '{collection}'). Serving it unpinned \
+                 means an arbitrary subset of timesteps; set `datetime` to an instant to pin it"
+            ),
+        });
     };
+
     Err(TileServerError::StacError(format!(
-        "query returns {n} items for one footprint ({id}); a STAC source must return \
-         exactly one item per footprint — {hint}"
+        "query returns {n} items for one footprint ({id}); a pinned STAC source must return \
+         exactly one item per footprint, but the provider appears to publish overlapping \
+         items for one instant (collection '{collection}', datetime={dt})"
     )))
 }
 
@@ -2070,16 +2107,30 @@ mod mock_api_tests {
 
     // ---- one item per footprint (the global STAC contract) ----
 
+    /// The message a duplicate footprint produces, whichever way it is
+    /// reported. Unpinned returns it as a warning; pinned as an error.
+    fn duplicate_message(assets: &[StacAsset], collection: &str, dt: Option<&str>) -> String {
+        match validate_single_item_per_footprint(assets, collection, dt) {
+            Ok(FootprintReport::Clean) => panic!("expected duplicates, got a clean report"),
+            Ok(FootprintReport::Duplicates { message }) => message,
+            Err(e) => e.to_string(),
+        }
+    }
+
     #[test]
-    fn multiplicity_rejects_two_items_on_one_footprint() {
+    fn multiplicity_unpinned_warns_instead_of_failing() {
+        // An unpinned source must NOT stop the server: existing configs rely on
+        // this. It still surfaces the problem, loudly.
         let bbox = [-122.5, 37.7, -122.3, 37.9];
         let assets = vec![asset_at("a", bbox), asset_at("b", bbox)];
-        let err = validate_single_item_per_footprint(&assets, "sentinel", None)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("2 items for one footprint"), "{err}");
-        assert!(err.contains("time-series"), "{err}");
-        assert!(err.contains("`datetime`"), "{err}");
+        let report = validate_single_item_per_footprint(&assets, "sentinel", None)
+            .expect("an unpinned source must never fail the startup check");
+        let FootprintReport::Duplicates { message } = report else {
+            panic!("expected a duplicate report");
+        };
+        assert!(message.contains("2 items for one footprint"), "{message}");
+        assert!(message.contains("time-series"), "{message}");
+        assert!(message.contains("`datetime`"), "{message}");
     }
 
     #[test]
@@ -2088,13 +2139,19 @@ mod mock_api_tests {
             asset_at("a", [-122.5, 37.7, -122.3, 37.9]),
             asset_at("b", [-122.3, 37.7, -122.1, 37.9]),
         ];
-        assert!(validate_single_item_per_footprint(&assets, "sentinel", None).is_ok());
+        assert!(matches!(
+            validate_single_item_per_footprint(&assets, "sentinel", None),
+            Ok(FootprintReport::Clean)
+        ));
     }
 
     #[test]
     fn multiplicity_allows_empty_result() {
-        // Ocean bboxes are legitimately empty; only multiplicity is fatal.
-        assert!(validate_single_item_per_footprint(&[], "sentinel", None).is_ok());
+        // Ocean bboxes are legitimately empty; nothing to report.
+        assert!(matches!(
+            validate_single_item_per_footprint(&[], "sentinel", None),
+            Ok(FootprintReport::Clean)
+        ));
     }
 
     /// An asset on a known grid cell, with a bbox that is deliberately NOT
@@ -2125,13 +2182,11 @@ mod mock_api_tests {
             .map(|(i, b)| asset_on_grid(&format!("S2B_33UVR_{i}"), "MGRS-33UVR", *b))
             .collect();
 
-        let err = validate_single_item_per_footprint(&assets, "sentinel-2-l2a", None)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("grid MGRS-33UVR"), "{err}");
-        assert!(err.contains("time-series"), "{err}");
+        let msg = duplicate_message(&assets, "sentinel-2-l2a", None);
+        assert!(msg.contains("grid MGRS-33UVR"), "{msg}");
+        assert!(msg.contains("time-series"), "{msg}");
         // All 7 items are reported, not just the first pair found.
-        assert!(err.contains("7 items for one footprint"), "{err}");
+        assert!(msg.contains("7 items for one footprint"), "{msg}");
     }
 
     #[test]
@@ -2142,7 +2197,10 @@ mod mock_api_tests {
             asset_on_grid("a", "MGRS-33UVR", [14.0, 49.9, 14.7, 50.3]),
             asset_on_grid("b", "MGRS-33UWR", [14.0, 49.9, 14.7, 50.3]),
         ];
-        assert!(validate_single_item_per_footprint(&assets, "c", None).is_ok());
+        assert!(matches!(
+            validate_single_item_per_footprint(&assets, "c", None),
+            Ok(FootprintReport::Clean)
+        ));
     }
 
     #[test]
@@ -2153,10 +2211,8 @@ mod mock_api_tests {
             asset_on_grid("a", "MGRS-33UVR", [14.03, 49.90, 14.64, 50.20]),
             asset_on_grid("b", "MGRS-33UVR", [14.23, 49.90, 14.84, 50.20]),
         ];
-        let err = validate_single_item_per_footprint(&assets, "c", None)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("2 items for one footprint"), "{err}");
+        let msg = duplicate_message(&assets, "c", None);
+        assert!(msg.contains("2 items for one footprint"), "{msg}");
     }
 
     #[test]
@@ -2165,7 +2221,10 @@ mod mock_api_tests {
             asset_on_grid("a", "MGRS-33UVR", [14.0, 49.9, 14.7, 50.3]),
             asset_on_grid("b", "mgrs-33uvr", [14.0, 49.9, 14.7, 50.3]),
         ];
-        assert!(validate_single_item_per_footprint(&assets, "c", None).is_err());
+        assert!(matches!(
+            validate_single_item_per_footprint(&assets, "c", None),
+            Ok(FootprintReport::Duplicates { .. })
+        ));
     }
 
     #[test]
@@ -2176,7 +2235,10 @@ mod mock_api_tests {
             asset_on_grid("a", "  ", [-122.5, 37.7, -122.3, 37.9]),
             asset_on_grid("b", "", [-122.3, 37.7, -122.1, 37.9]),
         ];
-        assert!(validate_single_item_per_footprint(&assets, "c", None).is_ok());
+        assert!(matches!(
+            validate_single_item_per_footprint(&assets, "c", None),
+            Ok(FootprintReport::Clean)
+        ));
     }
 
     #[test]
@@ -2187,7 +2249,10 @@ mod mock_api_tests {
             asset_on_grid("a", "", [-122.50000, 37.70000, -122.30000, 37.90000]),
             asset_on_grid("b", "", [-122.50001, 37.70001, -122.29999, 37.90001]),
         ];
-        assert!(validate_single_item_per_footprint(&assets, "c", None).is_err());
+        assert!(matches!(
+            validate_single_item_per_footprint(&assets, "c", None),
+            Ok(FootprintReport::Duplicates { .. })
+        ));
     }
 
     #[test]
@@ -2197,7 +2262,10 @@ mod mock_api_tests {
             asset_on_grid("a", "", [-122.5, 37.7, -122.3, 37.9]),
             asset_on_grid("b", "", [-122.3, 37.7, -122.1, 37.9]),
         ];
-        assert!(validate_single_item_per_footprint(&assets, "c", None).is_ok());
+        assert!(matches!(
+            validate_single_item_per_footprint(&assets, "c", None),
+            Ok(FootprintReport::Clean)
+        ));
     }
 
     #[test]
@@ -2207,18 +2275,58 @@ mod mock_api_tests {
         a.grid_code = None;
         let mut b = asset_at("b", [f64::NAN, 37.7, -122.3, 37.9]);
         b.grid_code = None;
-        assert!(validate_single_item_per_footprint(&[a, b], "c", None).is_err());
+        assert!(matches!(
+            validate_single_item_per_footprint(&[a, b], "c", None),
+            Ok(FootprintReport::Duplicates { .. })
+        ));
+    }
+
+    #[test]
+    fn multiplicity_lets_the_dev_postgres_sentinel2_source_boot() {
+        // The regression that motivated this split. `data/configs/dev-postgres.toml`
+        // defines `sentinel2` with no `datetime`, `max_items = 25`, and a bbox
+        // over Europe; it returns 25 Earth Search items across 17 MGRS tiles,
+        // two per cell. A hard failure here stops a config that has always
+        // started.
+        let assets: Vec<_> = (0..25)
+            .map(|i| {
+                let tile = format!("MGRS-33U{:02}", i % 17);
+                asset_on_grid(&format!("S2B_{i}"), &tile, [6.0, 43.0, 10.0, 46.0])
+            })
+            .collect();
+
+        assert!(
+            matches!(
+                validate_single_item_per_footprint(&assets, "sentinel-2-l2a", None),
+                Ok(FootprintReport::Duplicates { .. })
+            ),
+            "an unpinned source must warn, never fail, so existing configs keep booting"
+        );
+
+        // The same data pinned *is* an error: the user asserted one item.
+        assert!(
+            validate_single_item_per_footprint(
+                &assets,
+                "sentinel-2-l2a",
+                Some("2024-06-01T00:00:00Z")
+            )
+            .is_err(),
+            "a pinned source that returns duplicates is a configuration error"
+        );
     }
 
     #[test]
     fn multiplicity_pinned_message_blames_the_provider() {
         let bbox = [-122.5, 37.7, -122.3, 37.9];
         let assets = vec![asset_at("a", bbox), asset_at("b", bbox)];
-        let err =
+        let Err(e) =
             validate_single_item_per_footprint(&assets, "sentinel", Some("2024-01-01T00:00:00Z"))
-                .unwrap_err()
-                .to_string();
+        else {
+            panic!("a pinned source must fail when the provider returns duplicates");
+        };
+        let err = e.to_string();
         assert!(err.contains("overlapping items for one instant"), "{err}");
+        // The pinned path must not tell the user to set what they already set.
         assert!(!err.contains("set `datetime`"), "{err}");
     }
 
@@ -2282,17 +2390,28 @@ mod mock_api_tests {
     }
 
     #[tokio::test]
-    async fn new_rejects_a_time_series_fixture_at_startup() {
-        // Two items, one footprint: the global STAC contract, exercised through
-        // the real construction path rather than the helper alone.
+    async fn new_boots_an_unpinned_time_series_but_rejects_a_pinned_one() {
+        // Two items over one footprint, exercised through the real
+        // construction path. Unpinned it must BOOT — existing configs (notably
+        // `dev-postgres.toml`'s `sentinel2`) return duplicates and must keep
+        // starting. Pinned it must fail: the user asserted one item.
         let (base, _) = mock_api().await;
-        let err = StacSource::new(&config(&format!("{base}/dupe"), false))
-            .await
-            .err()
-            .unwrap()
-            .to_string();
+        let api = format!("{base}/dupe");
+
+        assert!(
+            StacSource::new(&config(&api, false)).await.is_ok(),
+            "an unpinned source with duplicate footprints must still start"
+        );
+
+        let pinned: SourceConfig = toml::from_str(&format!(
+            "id = \"s2\"\ntype = \"stac\"\npath = \"{api}\"\ncollection = \"sentinel\"\n\
+             asset_role = \"visual\"\nmax_items = 7\ndynamic = false\n\
+             datetime = \"2024-06-01T00:00:00Z\"\n"
+        ))
+        .unwrap();
+        let err = StacSource::new(&pinned).await.err().unwrap().to_string();
         assert!(err.contains("one item per footprint"), "{err}");
-        assert!(err.contains("time-series"), "{err}");
+        assert!(err.contains("overlapping items for one instant"), "{err}");
         assert!(err.contains("source 's2'"), "{err}");
     }
 
