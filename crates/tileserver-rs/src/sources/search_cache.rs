@@ -85,7 +85,12 @@ pub struct SearchKey {
 }
 
 impl SearchKey {
-    /// Build a key, snapping the bbox to [`STAC_BBOX_KEY_GRID`].
+    /// Build a key for a bbox search.
+    ///
+    /// The bbox is aligned outward via [`grid_aligned_bbox`], so the key
+    /// identifies exactly the box the caller must send upstream. Callers go
+    /// through [`grid_aligned_bbox`] themselves to obtain that box — the
+    /// alignment is idempotent, so doing it twice is free and consistent.
     #[must_use]
     pub fn new(
         api_url: &str,
@@ -99,7 +104,7 @@ impl SearchKey {
             collection: Arc::from(collection),
             asset_role: Arc::from(asset_role),
             max_items,
-            bbox_bits: bbox.map(snap_bits),
+            bbox_bits: grid_aligned_bbox(bbox).map(bits),
         }
     }
 }
@@ -116,23 +121,55 @@ impl fmt::Debug for SearchKey {
     }
 }
 
-/// Snap one coordinate to the key grid and return its bits.
+/// Align a bbox outward to the search grid.
 ///
-/// `to_bits` makes two details newly load-bearing, so both are handled here
-/// rather than left to chance:
+/// West and south move **down** (`floor`), east and north move **up**
+/// (`ceil`). The aligned box therefore always *contains* the input, so a
+/// search run on it cannot drop an asset that touches the original edge.
+/// `round` would be wrong here: it can move an edge inward and lose an asset
+/// that only covers the strip between the tile's bbox and the rounded edge.
+///
+/// This is the single definition of "which bbox does a key stand for". The
+/// key and the upstream query must both use it — see
+/// [`SearchKey::new`] and `discover_assets_by_bbox`. Snapping only in the key
+/// (the previous behaviour) let one tile's result serve a neighbour, because
+/// at z13+ a tile is smaller than one grid cell and neighbours share a key.
+///
+/// Non-finite values are passed through untouched; [`bits`] collapses them.
+#[must_use]
+pub fn grid_aligned_bbox(bbox: [f64; 4]) -> [f64; 4] {
+    if !bbox.iter().all(|v| v.is_finite()) {
+        return bbox;
+    }
+    let snap = |v: f64, up: bool| {
+        let cells = v / STAC_BBOX_KEY_GRID;
+        let cells = if up { cells.ceil() } else { cells.floor() };
+        cells * STAC_BBOX_KEY_GRID
+    };
+    [
+        snap(bbox[0], false),
+        snap(bbox[1], false),
+        snap(bbox[2], true),
+        snap(bbox[3], true),
+    ]
+}
+
+/// Bits of an already-grid-aligned coordinate.
+///
+/// `to_bits` makes two details load-bearing, so both are handled here rather
+/// than left to chance:
 ///
 /// - `-0.0` and `0.0` are numerically equal but have different bit patterns,
 ///   so they would hash to separate keys. Both normalize to `0.0`.
 /// - Non-finite input (a malformed bbox) would otherwise produce a distinct
 ///   key per NaN payload. All non-finite values collapse to one sentinel so a
 ///   bad bbox cannot spray entries across the cache.
-fn snap_bits(v: f64) -> u64 {
+fn bits(v: f64) -> u64 {
     if !v.is_finite() {
         return u64::MAX;
     }
-    let snapped = (v / STAC_BBOX_KEY_GRID).round() * STAC_BBOX_KEY_GRID;
     // `+ 0.0` turns `-0.0` into `0.0` without disturbing any other value.
-    (snapped + 0.0).to_bits()
+    (v + 0.0).to_bits()
 }
 
 /// Process-global cache of coalesced STAC bbox searches.
