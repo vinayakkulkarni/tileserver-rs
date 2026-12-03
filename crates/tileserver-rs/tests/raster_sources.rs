@@ -491,6 +491,7 @@ mod error_handling {
             asset_role: "data".to_string(),
             dynamic: false,
             max_items: 500,
+            max_total_items: None,
             stac_bbox: None,
             pixel_selection: tileserver_rs::config::PixelSelectionMethod::First,
             tile_path_template: None,
