@@ -980,16 +980,20 @@ pub struct SourceConfig {
     #[serde(default = "default_stac_max_items")]
     pub max_items: usize,
     /// Upper bound on the TOTAL number of STAC items fetched per tile across
-    /// all pages. The dynamic path follows `links[rel="next"]` until the bbox
-    /// is exhausted or this cap is hit, so dense spatial-grid collections fill
-    /// a tile completely instead of rendering only the first page's footprints.
+    /// all pages. Unset (the default) means **exactly one request**: the cap
+    /// resolves to [`Self::max_items`], so a config that only sets `max_items`
+    /// behaves as it always has.
     ///
-    /// Defaults to 64: enough to cover a mid-zoom tile in a dense per-tile-COG
-    /// grid, while bounding per-tile remote opens (each item is a separate COG
-    /// open, so this is the dominant cold-tile cost). Raise for sparser
-    /// collections or when serving low zooms deliberately.
-    #[serde(default = "default_stac_max_total_items")]
-    pub max_total_items: usize,
+    /// Set it ABOVE `max_items` to opt into pagination. The dynamic path then
+    /// follows `links[rel="next"]` until the bbox is exhausted or this cap is
+    /// hit, so dense spatial-grid collections fill a tile completely instead of
+    /// rendering only the first page's footprints. That costs one sequential
+    /// request per page and one remote COG open per item, so it is opt-in
+    /// rather than the default: a time-series collection (Sentinel-2) matches
+    /// 64+ items for every tile z8-z14, which turned one request into thirteen
+    /// and made a tile ~9x slower.
+    #[serde(default)]
+    pub max_total_items: Option<usize>,
     /// Optional WGS-84 bounding box `[west, south, east, north]` used to scope
     /// Phase 1 static discovery AND to override the merged item bounds exposed
     /// to clients. Essential when a global STAC collection would otherwise
@@ -1146,10 +1150,6 @@ fn default_stac_asset_role() -> String {
 
 fn default_stac_max_items() -> usize {
     100
-}
-
-fn default_stac_max_total_items() -> usize {
-    64
 }
 
 #[cfg(feature = "dem")]

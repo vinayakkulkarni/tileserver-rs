@@ -118,7 +118,10 @@ impl StacSource {
                 collection: collection.to_string(),
                 asset_role: asset_role.to_string(),
                 max_items,
-                max_total_items: config.max_total_items,
+                // Unset means "one request": the cap is the page size. Only a
+                // user who raises `max_total_items` above `max_items` opts
+                // into pagination.
+                max_total_items: config.max_total_items.unwrap_or(max_items),
                 template: config.clone(),
             })
         } else {
@@ -260,10 +263,7 @@ async fn search_assets(
     body: &serde_json::Value,
     asset_role: &str,
 ) -> Result<Vec<StacAsset>> {
-    let client = reqwest::Client::builder()
-        .user_agent("tileserver-rs/stac")
-        .build()
-        .map_err(|e| TileServerError::StacError(format!("failed to create HTTP client: {e}")))?;
+    let client = stac_client()?;
     let response = client
         .post(build_search_url(api_url))
         .json(body)
@@ -281,6 +281,34 @@ async fn search_assets(
         .await
         .map_err(|e| TileServerError::StacError(format!("failed to parse stac response: {e}")))?;
     extract_assets_from_item_collection(&body, asset_role)
+}
+
+/// Shared HTTP client for STAC searches.
+///
+/// Built once, on first use. Constructing a client per search forced a fresh
+/// TLS handshake on every tile, which the dynamic path paid for each time.
+///
+/// The `timeout` bounds a stuck upstream: without it a hung catalogue could
+/// hold a tile request open indefinitely. It is a whole-request timeout, so it
+/// covers connect, TLS and body read together.
+static STAC_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+
+/// Upper bound on a single STAC HTTP request.
+const STAC_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Get the process-wide STAC client, building it on first call.
+fn stac_client() -> Result<&'static reqwest::Client> {
+    if let Some(client) = STAC_CLIENT.get() {
+        return Ok(client);
+    }
+    let built = reqwest::Client::builder()
+        .user_agent("tileserver-rs/stac")
+        .timeout(STAC_REQUEST_TIMEOUT)
+        .build()
+        .map_err(|e| TileServerError::StacError(format!("failed to create HTTP client: {e}")))?;
+    // A concurrent first call may win the race; `get_or_init` keeps whichever
+    // lands first and drops the other. Both are equivalent.
+    Ok(STAC_CLIENT.get_or_init(|| built))
 }
 
 /// Build the STAC API search endpoint URL from a base API URL.
@@ -508,10 +536,7 @@ pub async fn discover_assets_by_bbox(
     bbox: [f64; 4],
 ) -> Result<Vec<StacAsset>> {
     let search_url = build_search_url(api_url);
-    let client = reqwest::Client::builder()
-        .user_agent("tileserver-rs/stac")
-        .build()
-        .map_err(|e| TileServerError::StacError(format!("failed to create HTTP client: {e}")))?;
+    let client = stac_client()?;
 
     // Page size: at least 1, never more than the total cap.
     let page_size = max_items.max(1).min(max_total_items.max(1));
@@ -546,13 +571,17 @@ pub async fn discover_assets_by_bbox(
 
         let request = match &next {
             None => client.post(&search_url).json(&initial_body),
-            Some(NextPage::Body { body, merge }) => {
+            Some(NextPage::Body { href, body, merge }) => {
                 let payload = if *merge {
                     merge_bodies(&initial_body, body)
                 } else {
                     body.clone()
                 };
-                client.post(&search_url).json(&payload)
+                // Post where the link says to; fall back to the catalog's
+                // `/search` when it carries no href.
+                client
+                    .post(href.as_deref().unwrap_or(search_url.as_str()))
+                    .json(&payload)
             }
             Some(NextPage::Href { href, method }) => {
                 if *method == reqwest::Method::POST {
@@ -646,8 +675,11 @@ const MAX_PAGES: usize = 32;
 /// replaces it) or follows `href` with `method` (GET by default).
 #[derive(Debug)]
 enum NextPage {
-    /// POST this body back to the catalog's `/search`.
+    /// POST this body, to the link's `href` when it has one, else the
+    /// catalog's `/search`. The spec says to use the link's `href`; the two
+    /// coincide on Earth Search but need not in general.
     Body {
+        href: Option<String>,
         body: serde_json::Value,
         merge: bool,
     },
@@ -663,9 +695,10 @@ impl NextPage {
     /// a `next` link that points back at a page already fetched.
     fn signature(&self) -> String {
         match self {
-            Self::Body { body, merge } => {
+            Self::Body { href, body, merge } => {
                 format!(
-                    "body:{merge}:{}",
+                    "body:{merge}:{}:{}",
+                    href.as_deref().unwrap_or_default(),
                     serde_json::to_string(body).unwrap_or_default()
                 )
             }
@@ -692,6 +725,11 @@ fn next_page_request(body: &serde_json::Value) -> Option<NextPage> {
     // Shape 1: the link carries the whole next request body.
     if let Some(payload) = next.get("body").filter(|b| b.is_object()) {
         return Some(NextPage::Body {
+            href: next
+                .get("href")
+                .and_then(|h| h.as_str())
+                .filter(|h| !h.is_empty())
+                .map(str::to_string),
             body: payload.clone(),
             merge: next
                 .get("merge")
@@ -788,6 +826,9 @@ fn asset_cog_config(template: &SourceConfig, href: &str) -> SourceConfig {
         asset_role: template.asset_role.clone(),
         dynamic: false,
         max_items: template.max_items,
+        // Stays `None` when unset: this is a template that may itself be
+        // resolved later, so resolving `max_items` here would silently turn an
+        // opt-out into an opt-in.
         max_total_items: template.max_total_items,
         stac_bbox: template.stac_bbox,
         pixel_selection: template.pixel_selection,
@@ -1777,6 +1818,8 @@ mod mock_api_tests {
     async fn mock_api() -> (String, Requests) {
         use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
         let requests: Requests = Arc::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
         let log = |r: Requests| {
             move |Json(body): Json<serde_json::Value>| {
                 r.lock().unwrap().push(body);
@@ -1787,6 +1830,14 @@ mod mock_api_tests {
         let one = requests.clone();
         let pages = requests.clone();
         let fail2 = requests.clone();
+        // The mock advertises its OWN /search as the next link's href: the
+        // spec says a `body` link is POSTed to its href, so an external URL
+        // here would send the test's traffic off-host.
+        // One per `move` closure (a move closure captures the whole String).
+        // Each points at the route that mock actually serves: with the spec's
+        // `body`-link rule honoured, the link's href is POSTed verbatim.
+        let self_search_pages = format!("{base}/pages/search");
+        let self_search_fail2 = format!("{base}/fail2/search");
         let app = Router::new()
             .route(
                 "/two/search",
@@ -1831,7 +1882,7 @@ mod mock_api_tests {
                                     "rel": "next",
                                     "method": "POST",
                                     "merge": false,
-                                    "href": "https://stac.example.org/search",
+                                    "href": self_search_pages.clone(),
                                     "body": {
                                         "collections": ["sentinel"],
                                         "bbox": [0.0, 0.0, 0.0, 0.0],
@@ -1869,7 +1920,7 @@ mod mock_api_tests {
                                     "rel": "next",
                                     "method": "POST",
                                     "merge": false,
-                                    "href": "https://stac.example.org/search",
+                                    "href": self_search_fail2.clone(),
                                     "body": {
                                         "collections": ["sentinel"],
                                         "bbox": [0.0, 0.0, 0.0, 0.0],
@@ -1883,8 +1934,6 @@ mod mock_api_tests {
                     }
                 }),
             );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (base, requests)
     }
@@ -2061,7 +2110,7 @@ mod mock_api_tests {
         // reader that only looks for `body.token` stops after page one.
         let body = earth_search_next_link("abc123");
         match next_page_request(&body).expect("a body-carrying next link") {
-            NextPage::Body { body, merge } => {
+            NextPage::Body { body, merge, .. } => {
                 assert_eq!(body.get("next").and_then(|v| v.as_str()), Some("abc123"));
                 assert!(body.get("collections").is_some(), "whole request is resent");
                 assert!(!merge, "`merge: false` replaces the body");
@@ -2169,8 +2218,8 @@ mod mock_api_tests {
     fn test_source_config_max_total_items_defaults_and_overrides() {
         use crate::config::{SourceConfig, SourceType};
 
-        // Omitted -> default cap (bounds per-tile remote COG opens for dense
-        // spatial grids).
+        // Omitted -> `None`, which resolves to `max_items` and therefore
+        // means exactly one request. Pagination is opt-in.
         let toml = r#"
 id = "s"
 type = "stac"
@@ -2179,7 +2228,7 @@ collection = "C"
 "#;
         let cfg: SourceConfig = toml::from_str(toml).expect("parses");
         assert_eq!(cfg.source_type, SourceType::Stac);
-        assert_eq!(cfg.max_total_items, 64);
+        assert_eq!(cfg.max_total_items, None);
 
         // Explicit override is honoured.
         let toml = r#"
@@ -2192,7 +2241,61 @@ max_total_items = 200
 "#;
         let cfg: SourceConfig = toml::from_str(toml).expect("parses");
         assert_eq!(cfg.max_items, 20);
-        assert_eq!(cfg.max_total_items, 200);
+        assert_eq!(cfg.max_total_items, Some(200));
+    }
+
+    /// A config that sets only `max_items` must make exactly ONE request.
+    ///
+    /// Regression: `max_total_items` defaulted to 64, so `max_items = 5` still
+    /// paged 13 times over a time-series collection and opened 64 assets
+    /// instead of 5 — ~9x slower per tile for identical output.
+    #[tokio::test]
+    async fn max_items_alone_sends_exactly_one_request() {
+        let (base, requests) = mock_api().await;
+        let api = format!("{base}/pages");
+        // `max_items = 2` and `/pages` returns exactly 2 features per page, so
+        // page one is FULL: the short-page stop cannot fire and only the total
+        // cap can end the loop. That is what makes this test discriminate — an
+        // earlier version used `max_items = 7`, which stopped on the short page
+        // and passed even with the old `64` default restored.
+        let toml = format!(
+            "id = \"s2\"\ntype = \"stac\"\npath = \"{api}\"\ncollection = \"sentinel\"\n\
+             asset_role = \"visual\"\nmax_items = 2\ndynamic = true\n"
+        );
+        let cfg: SourceConfig = toml::from_str(&toml).unwrap();
+        assert_eq!(cfg.max_total_items, None, "the cap must be left unset");
+        let source = StacSource::new(&cfg).await.unwrap();
+        // `new` performs its own discovery search; measure only the tile.
+        let before = requests.lock().unwrap().len();
+
+        let _ = source.get_tile(10, 163, 395).await;
+        let after = requests.lock().unwrap().len();
+        assert_eq!(
+            after - before,
+            1,
+            "max_items alone must mean one request, got {} for a single tile",
+            after - before
+        );
+    }
+
+    /// Raising `max_total_items` above `max_items` is the opt-in for paging.
+    #[tokio::test]
+    async fn explicit_max_total_items_opts_into_pagination() {
+        let (base, requests) = mock_api().await;
+        let api = format!("{base}/pages");
+        let toml = format!(
+            "id = \"s2\"\ntype = \"stac\"\npath = \"{api}\"\ncollection = \"sentinel\"\n\
+             asset_role = \"visual\"\nmax_items = 2\nmax_total_items = 64\n\
+             dynamic = true\n"
+        );
+        let cfg: SourceConfig = toml::from_str(&toml).unwrap();
+        assert_eq!(cfg.max_total_items, Some(64));
+        let source = StacSource::new(&cfg).await.unwrap();
+        let _ = source.get_tile(10, 163, 395).await;
+        assert!(
+            requests.lock().unwrap().len() > 1,
+            "an explicit cap above max_items must paginate"
+        );
     }
 
     // ---- Pagination loop -------------------------------------------------

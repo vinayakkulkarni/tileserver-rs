@@ -338,7 +338,7 @@ mod tests {
             asset_role: "visual".to_string(),
             dynamic: false,
             max_items: 100,
-            max_total_items: 64,
+            max_total_items: None,
             stac_bbox: None,
             pixel_selection: crate::config::PixelSelectionMethod::default(),
             tile_path_template: None,
