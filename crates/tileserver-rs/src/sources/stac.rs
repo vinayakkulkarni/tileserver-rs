@@ -62,11 +62,15 @@ pub struct StacSource {
 #[derive(Clone)]
 struct DynamicConfig {
     /// STAC API root URL (same as static path).
-    api_url: String,
+    ///
+    /// `Arc<str>` rather than `String`: every tile request clones these into a
+    /// [`SearchKey`], and an `Arc` clone is a pointer bump instead of a heap
+    /// copy on the hot path.
+    api_url: Arc<str>,
     /// Collection id to search within.
-    collection: String,
+    collection: Arc<str>,
     /// Asset role used to pick the COG asset out of returned items.
-    asset_role: String,
+    asset_role: Arc<str>,
     /// Upper bound on items inspected per tile.
     max_items: usize,
     /// Base SourceConfig cloned into each ad-hoc [`CogSource`].
@@ -109,9 +113,9 @@ impl StacSource {
 
         let dynamic = if config.dynamic {
             Some(DynamicConfig {
-                api_url: api_url.to_string(),
-                collection: collection.to_string(),
-                asset_role: asset_role.to_string(),
+                api_url: Arc::from(api_url.as_str()),
+                collection: Arc::from(collection),
+                asset_role: Arc::from(asset_role.as_str()),
                 max_items,
                 template: config.clone(),
             })
@@ -469,7 +473,48 @@ pub fn tile_to_wgs84_bbox(z: u8, x: u32, y: u32) -> [f64; 4] {
 /// # Errors
 ///
 /// Returns [`TileServerError::StacError`] on HTTP or JSON failure.
+/// Discover COG assets for a bbox, coalescing identical searches.
+///
+/// This is the entry point used by the dynamic per-tile path. It routes the
+/// underlying [`search_assets_by_bbox`] through the process-global
+/// [`search_cache`], collapsing a viewport's burst of same-area searches into a
+/// single upstream request (see that module for why).
+///
+/// # Errors
+///
+/// Returns the upstream [`TileServerError`], shared behind an [`Arc`] so a
+/// coalesced burst does not clone (and `TileServerError` is not `Clone`).
 pub async fn discover_assets_by_bbox(
+    api_url: &str,
+    collection: &str,
+    asset_role: &str,
+    max_items: usize,
+    bbox: [f64; 4],
+) -> std::result::Result<Vec<StacAsset>, Arc<TileServerError>> {
+    // Align once, then use that box for BOTH the key and the upstream query.
+    // Snapping only in the key let a tile's result serve a neighbour: at z13+
+    // a tile is smaller than one grid cell, so neighbours share a key and the
+    // first tile's assets answered all of them. Searching the exact box the
+    // key stands for keeps the cache honest.
+    let bbox = super::search_cache::grid_aligned_bbox(bbox);
+    let key = super::search_cache::SearchKey::new(api_url, collection, asset_role, max_items, bbox);
+    super::search_cache::global()
+        .get_or_search(key, || {
+            search_assets_by_bbox(api_url, collection, asset_role, max_items, bbox)
+        })
+        .await
+}
+
+/// Run the bbox search against the upstream API (uncoalesced).
+///
+/// Callers should go through [`discover_assets_by_bbox`] so concurrent
+/// identical searches are coalesced.
+///
+/// # Errors
+///
+/// Returns [`TileServerError::StacError`] if the HTTP request fails, the
+/// response status is non-2xx, or the response JSON is malformed.
+async fn search_assets_by_bbox(
     api_url: &str,
     collection: &str,
     asset_role: &str,
@@ -1516,7 +1561,9 @@ mod mock_api_tests {
     }
 
     /// `/two/search` and `/one/search` answer with items, `/down/search`
-    /// with a 500, `/odd/search` with JSON that is not an ItemCollection.
+    /// with a 500, `/odd/search` with JSON that is not an ItemCollection,
+    /// `/edge/search` with one asset that sits inside a single grid cell's
+    /// eastern tile only.
     async fn mock_api() -> (String, Requests) {
         use axum::{Json, Router, http::StatusCode, routing::post};
         let requests: Requests = Arc::default();
@@ -1528,6 +1575,7 @@ mod mock_api_tests {
         };
         let two = requests.clone();
         let one = requests.clone();
+        let edge = requests.clone();
         let app = Router::new()
             .route(
                 "/two/search",
@@ -1549,6 +1597,35 @@ mod mock_api_tests {
                     async move {
                         log(r)(body).await;
                         Json(serde_json::json!({ "type": "FeatureCollection", "features": [item("a", 1.0)] }))
+                    }
+                }),
+            )
+            .route(
+                "/edge/search",
+                post(move |body: Json<serde_json::Value>| {
+                    let r = edge.clone();
+                    async move {
+                        log(r)(body).await;
+                        // Sits inside z14 tile x=8828 ([13.97461 .. 13.99658])
+                        // and OUTSIDE its neighbour x=8827 ([13.95264 .. 13.9765]).
+                        // Both tiles align to the same 0.05 deg cell, so a
+                        // cache that searched only one tile's real bbox would
+                        // answer the other tile with this tile's smaller result.
+                        Json(serde_json::json!({
+                            "type": "FeatureCollection",
+                            "features": [{
+                                "type": "Feature", "stac_version": "1.0.0", "id": "edge",
+                                "geometry": null,
+                                "bbox": [13.980, 44.080, 13.990, 44.085],
+                                "properties": { "datetime": "2024-01-01T00:00:00Z" },
+                                "links": [],
+                                "assets": { "visual": {
+                                    "href": "https://example.invalid/edge.tif",
+                                    "type": "image/tiff; application=geotiff; profile=cloud-optimized",
+                                    "roles": ["visual"]
+                                } }
+                            }]
+                        }))
                     }
                 }),
             )
@@ -1635,6 +1712,51 @@ mod mock_api_tests {
         assert_eq!(sent["bbox"], serde_json::json!([1.0, 2.0, 3.0, 4.0]));
     }
 
+    /// The cache key and the upstream query must cover the same bbox.
+    ///
+    /// Regression: `SearchKey` aligned the bbox to the 0.05 deg grid but
+    /// `discover_assets_by_bbox` searched the tile's real bbox. At z13+ a tile
+    /// is smaller than one grid cell, so neighbouring tiles share a key and the
+    /// first tile's result was served to all of them — dropping any asset that
+    /// covered only a neighbour. The window used to last only while a search
+    /// was in flight; `moka` held it for the full TTL.
+    #[tokio::test]
+    async fn bbox_search_uses_the_same_aligned_bbox_the_key_stands_for() {
+        let (base, requests) = mock_api().await;
+        // Each mock server has its own port, so the key is unique to this
+        // test: no cache clearing, which would disturb tests running in
+        // parallel against the same global cache.
+        let api = format!("{base}/edge");
+
+        // z14 x=8827 and x=8828 share the 0.05 deg cell [13.95, 44.05, 14.0, 44.1].
+        let first = tile_to_wgs84_bbox(14, 8827, 5952);
+        let second = tile_to_wgs84_bbox(14, 8828, 5952);
+        assert_ne!(
+            first, second,
+            "the two tiles must be genuinely distinct boxes"
+        );
+
+        for bbox in [first, second] {
+            let assets = discover_assets_by_bbox(&api, "c", "visual", 7, bbox)
+                .await
+                .expect("search ok");
+            assert_eq!(
+                assets.len(),
+                1,
+                "both tiles must see the asset that covers only the second one"
+            );
+        }
+
+        // One upstream call: the shared key coalesced the two tiles.
+        let sent = requests.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1, "the shared cell must coalesce to one search");
+        assert_eq!(
+            sent[0]["bbox"],
+            serde_json::json!([13.95, 44.05, 14.0, 44.1]),
+            "the query must use the aligned bbox, not the tile's real one"
+        );
+    }
+
     #[tokio::test]
     async fn discover_assets_reports_http_and_shape_errors() {
         let (base, _) = mock_api().await;
@@ -1683,7 +1805,7 @@ mod mock_api_tests {
             .await
             .unwrap();
         if let Some(dynamic) = source.dynamic.as_mut() {
-            dynamic.api_url = format!("{base}/down");
+            dynamic.api_url = Arc::from(format!("{base}/down").as_str());
         }
         assert!(source.get_tile(10, 163, 395).await.unwrap().is_none());
     }
