@@ -937,6 +937,7 @@ mod tests {
             dynamic: false,
             max_items: 500,
             stac_bbox: None,
+            datetime: None,
             pixel_selection: crate::config::PixelSelectionMethod::First,
             tile_path_template: None,
             tms: false,
