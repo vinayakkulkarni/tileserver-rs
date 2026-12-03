@@ -30,8 +30,11 @@
 //! `stdev`) skip masked contributions so partially-covered tiles do
 //! not pull the result toward zero.
 
+mod edge;
 mod methods;
 
+#[cfg_attr(not(feature = "stac"), allow(unused_imports))]
+pub(crate) use edge::{close_holes_1px, dilate_uncovered_into};
 pub use methods::{
     CountMethod, FirstMethod, HighestMethod, LowestCloudCoverMethod, LowestMethod, MeanMethod,
     MedianMethod, MosaicMethod, StdevMethod, build,
