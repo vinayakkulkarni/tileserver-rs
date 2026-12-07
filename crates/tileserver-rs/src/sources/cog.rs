@@ -153,6 +153,24 @@ impl CogSource {
         tile_size: u32,
         resampling: ResamplingMethod,
     ) -> Result<Option<TileData>> {
+        let rendered = self.render_tile(z, x, y, tile_size, resampling).await?;
+        Ok(Some(rendered.into_tile_data()))
+    }
+
+    /// Render one tile, and report whether it has a visible pixel.
+    ///
+    /// # Errors
+    ///
+    /// [`TileServerError::RasterError`] when the tile cannot be warped or
+    /// encoded.
+    pub(crate) async fn render_tile(
+        &self,
+        z: u8,
+        x: u32,
+        y: u32,
+        tile_size: u32,
+        resampling: ResamplingMethod,
+    ) -> Result<RenderedTile> {
         let (minx, miny, maxx, maxy) = tile_to_web_mercator_bbox(z, x, y);
 
         let target_resolution = (maxx - minx) / f64::from(tile_size);
@@ -199,7 +217,7 @@ impl CogSource {
             .acquire_with_reclaim(&render_pool)
             .await?;
 
-        let png_data = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             // Render from the handle borrowed above, then return it to the
             // pool on drop.
             render_tile_from_dataset(
@@ -215,13 +233,28 @@ impl CogSource {
             )
         })
         .await
-        .map_err(|e| TileServerError::RasterError(format!("task failed: {e}")))??;
+        .map_err(|e| TileServerError::RasterError(format!("task failed: {e}")))?
+    }
+}
 
-        Ok(Some(TileData {
-            data: Bytes::from(png_data),
+/// One rendered tile.
+#[derive(Debug)]
+pub(crate) struct RenderedTile {
+    /// The tile as a PNG.
+    pub(crate) png: Vec<u8>,
+    /// `true` when every pixel is fully transparent: the source has no data
+    /// in this tile. Read from the pixels before they are encoded, so a caller
+    /// does not have to decode the PNG to find out.
+    pub(crate) blank: bool,
+}
+
+impl RenderedTile {
+    pub(crate) fn into_tile_data(self) -> TileData {
+        TileData {
+            data: Bytes::from(self.png),
             format: TileFormat::Png,
             compression: TileCompression::None,
-        }))
+        }
     }
 }
 
@@ -400,7 +433,7 @@ fn render_tile_from_dataset(
     band_count: usize,
     resampling: ResamplingMethod,
     colormap: Option<&ColorMapConfig>,
-) -> Result<Vec<u8>> {
+) -> Result<RenderedTile> {
     let layout = BandLayout::new(band_count, colormap);
     let warped = warp_destination(layout, [minx, miny, maxx, maxy], tile_size)?;
     crate::sources::warp::reproject(dataset, &warped, resampling)?;
@@ -413,10 +446,12 @@ fn render_tile_from_dataset(
             img
         }
     };
-    let mut png_data = Vec::new();
-    img.write_to(&mut Cursor::new(&mut png_data), image::ImageFormat::Png)
+    // Stops at the first visible pixel, so a tile with data costs one compare.
+    let blank = img.pixels().all(|p| p[3] == 0);
+    let mut png = Vec::new();
+    img.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
         .map_err(|e| TileServerError::RasterError(format!("failed to encode PNG: {e}")))?;
-    Ok(png_data)
+    Ok(RenderedTile { png, blank })
 }
 
 /// Band layout of the MEM warp destination.
@@ -749,7 +784,7 @@ mod tests {
             &TEST_GT_FULL,
         );
         // Render the z0 world tile — the dataset covers it exactly.
-        let png = render_tile_from_dataset(
+        let rendered = render_tile_from_dataset(
             &ds,
             -WEB_MERCATOR_EXTENT,
             -WEB_MERCATOR_EXTENT,
@@ -761,6 +796,8 @@ mod tests {
             None,
         )
         .unwrap();
+        assert!(!rendered.blank, "the tile has source pixels");
+        let png = rendered.png;
         let img = image::load_from_memory(&png).unwrap().into_rgba8();
         // Deep inside the alpha-0 half: fully transparent (NOT opaque black).
         let left = img.get_pixel(32, 128);
@@ -796,7 +833,7 @@ mod tests {
             ],
             &TEST_GT_FULL,
         );
-        let png = render_tile_from_dataset(
+        let rendered = render_tile_from_dataset(
             &ds,
             -WEB_MERCATOR_EXTENT,
             -WEB_MERCATOR_EXTENT,
@@ -808,6 +845,8 @@ mod tests {
             None,
         )
         .unwrap();
+        assert!(!rendered.blank, "the tile has source pixels");
+        let png = rendered.png;
         let img = image::load_from_memory(&png).unwrap().into_rgba8();
         // No source alpha band: the warp-maintained destination alpha must
         // be fully opaque where the source covers the tile.
@@ -841,7 +880,7 @@ mod tests {
             &gt_nw,
         );
         // Render the SE quadrant tile (z1 1/1) — zero source overlap.
-        let png = render_tile_from_dataset(
+        let rendered = render_tile_from_dataset(
             &ds,
             0.0,
             -WEB_MERCATOR_EXTENT,
@@ -853,6 +892,8 @@ mod tests {
             None,
         )
         .unwrap();
+        assert!(rendered.blank, "no source pixel in this tile");
+        let png = rendered.png;
         let img = image::load_from_memory(&png).unwrap().into_rgba8();
         for px in img.pixels() {
             assert_eq!(

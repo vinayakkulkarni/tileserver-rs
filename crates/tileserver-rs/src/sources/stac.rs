@@ -19,6 +19,11 @@ const COG_MIME_TYPE: &str = "image/tiff; application=geotiff; profile=cloud-opti
 /// MIME type prefix for standard GeoTIFF files.
 const GEOTIFF_MIME_TYPE: &str = "image/tiff";
 
+/// Attempts for a bbox search, including the first.
+const STAC_SEARCH_MAX_ATTEMPTS: u32 = 3;
+/// Base backoff between search attempts; doubles per retry.
+const STAC_SEARCH_BACKOFF_MS: u64 = 100;
+
 /// A discovered COG asset from a STAC catalog item.
 ///
 /// The priority metadata (`datetime`, `cloud_cover`) drives pixel-selection
@@ -311,17 +316,85 @@ pub async fn discover_assets(
     search_assets(api_url, &search_body, asset_role).await
 }
 
+/// Send a search request. Send it again after a failure that can pass.
+///
+/// A tile needs an answer from a remote STAC API. Without a second try, one
+/// 502, 503 or 504 or one dropped connection leaves the tile empty.
+///
+/// The request goes out at most [`STAC_SEARCH_MAX_ATTEMPTS`] times, with a
+/// pause that doubles between attempts, and never after `deadline`. These
+/// results are final and are returned at once:
+///
+/// - a 4xx status other than 408 and 429, because the same request gets the
+///   same answer;
+/// - a timeout, because the catalogue already used the full time of one
+///   request and a second one would hold the tile for that long again.
+///
+/// The caller gets the last response, also when its status is still an error.
+async fn send_with_retry(
+    request: reqwest::RequestBuilder,
+    deadline: std::time::Instant,
+) -> std::result::Result<reqwest::Response, reqwest::Error> {
+    let mut attempt: u32 = 1;
+    loop {
+        // A request with a streamed body cannot be sent twice. A search
+        // carries JSON, so the copy always exists; if not, send once.
+        let Some(this_try) = request.try_clone() else {
+            return request.send().await;
+        };
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let this_try = if attempt == 1 {
+            this_try
+        } else {
+            this_try.timeout(left.min(STAC_REQUEST_TIMEOUT))
+        };
+        let result = this_try.send().await;
+
+        let can_pass = match &result {
+            Ok(response) => retryable_status(response.status()),
+            Err(e) => (e.is_connect() || e.is_request()) && !e.is_timeout(),
+        };
+        let pause = std::time::Duration::from_millis(STAC_SEARCH_BACKOFF_MS << (attempt - 1));
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if !can_pass || attempt >= STAC_SEARCH_MAX_ATTEMPTS || left <= pause {
+            return result;
+        }
+        match &result {
+            Ok(response) => tracing::warn!(
+                attempt,
+                max = STAC_SEARCH_MAX_ATTEMPTS,
+                status = %response.status(),
+                "stac search returned a status that can pass; trying again"
+            ),
+            Err(e) => tracing::warn!(
+                attempt,
+                max = STAC_SEARCH_MAX_ATTEMPTS,
+                error = %e,
+                "stac search request failed; trying again"
+            ),
+        }
+        tokio::time::sleep(pause).await;
+        attempt += 1;
+    }
+}
+
+/// True for HTTP statuses worth retrying: timeouts, rate limits, and 5xx.
+#[must_use]
+fn retryable_status(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::REQUEST_TIMEOUT
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || status.is_server_error()
+}
+
 /// POST `body` to the API's `/search` and pick each item's COG asset.
 async fn search_assets(
     api_url: &str,
     body: &serde_json::Value,
     asset_role: &str,
 ) -> Result<Vec<StacAsset>> {
-    let client = stac_client()?;
-    let response = client
-        .post(build_search_url(api_url))
-        .json(body)
-        .send()
+    let request = stac_client()?.post(build_search_url(api_url)).json(body);
+    let deadline = std::time::Instant::now() + STAC_SEARCH_BUDGET;
+    let response = send_with_retry(request, deadline)
         .await
         .map_err(|e| TileServerError::StacError(format!("stac api search failed: {e}")))?;
     if !response.status().is_success() {
@@ -1008,7 +1081,7 @@ async fn search_pages(
         )
         .timeout(request_timeout);
 
-        let response = match request.send().await {
+        let response = match send_with_retry(request, started + budget).await {
             Ok(response) => response,
             // Same rule as a bad status below: the first page is fatal, a
             // later page keeps what the search already has.
@@ -1319,7 +1392,21 @@ async fn render_single_asset(
     let cfg = asset_cog_config(template, &asset.href);
 
     match CogSource::from_file(&cfg).await {
-        Ok(src) => src.get_tile(z, x, y).await,
+        Ok(src) => {
+            let rendered = src.render_tile(z, x, y, 256, src.resampling()).await?;
+            // The same rule as the mosaic path: a tile with no visible pixel
+            // is "no tile". The tile cache does not store "no tile", so the
+            // next request renders again. A stored blank tile would show a
+            // hole until the cache entry expires.
+            if rendered.blank {
+                tracing::debug!(
+                    asset_id = %asset.id,
+                    "single-asset render has no visible pixel; treating as no-tile"
+                );
+                return Ok(None);
+            }
+            Ok(Some(rendered.into_tile_data()))
+        }
         Err(e) => {
             tracing::warn!(
                 asset_id = %asset.id,
@@ -1423,6 +1510,15 @@ fn composite_rendered(
     let Some(finalised) = method.finalize() else {
         return Ok(None);
     };
+    // A fully-transparent composite means every contributor rendered blank
+    // (upstream blips, partial coverage). Returning it as a real tile would
+    // let the caller write a blank hole into the tile cache for the whole TTL,
+    // turning a transient upstream failure into a persistent visible gap.
+    // Treat it as "no tile" instead so the next request retries.
+    if finalised.is_fully_masked() {
+        tracing::debug!("mosaic composited to a fully-transparent tile; treating as no-tile");
+        return Ok(None);
+    }
     let png = crate::raster::encode::to_png(&finalised)
         .map_err(|e| TileServerError::StacError(format!("mosaic png encode failed: {e}")))?;
     Ok(Some(png))
@@ -1490,6 +1586,52 @@ mod tests {
         assert!(composite_rendered(method, rendered).unwrap().is_none());
         let method = crate::raster::mosaic::build(crate::config::PixelSelectionMethod::First);
         assert!(composite_rendered(method, Vec::new()).unwrap().is_none());
+    }
+
+    #[test]
+    fn composite_rendered_drops_a_fully_transparent_tile() {
+        // Every contributor is fully transparent, so the composite is too.
+        // This must surface as "no tile", not as a blank PNG: a blank tile
+        // would be cached and hold the hole for the whole TTL.
+        let method = crate::raster::mosaic::build(crate::config::PixelSelectionMethod::First);
+        let rendered = vec![
+            ("a".to_string(), png_2x2([0, 0, 0, 0])),
+            ("b".to_string(), png_2x2([0, 0, 0, 0])),
+        ];
+        assert!(
+            composite_rendered(method, rendered).unwrap().is_none(),
+            "a fully-transparent composite must not become a served tile"
+        );
+    }
+
+    #[test]
+    fn composite_rendered_keeps_a_tile_with_one_opaque_pixel() {
+        // The guard must trigger only on *fully* masked output. A tile with a
+        // single real pixel is legitimate and must still be served.
+        let method = crate::raster::mosaic::build(crate::config::PixelSelectionMethod::First);
+        let rendered = vec![("a".to_string(), png_2x2([10, 20, 30, 255]))];
+        assert!(
+            composite_rendered(method, rendered).unwrap().is_some(),
+            "a partially opaque tile must still be served"
+        );
+    }
+
+    #[test]
+    fn retryable_status_classification() {
+        // Transient upstream conditions are worth a retry.
+        assert!(retryable_status(reqwest::StatusCode::REQUEST_TIMEOUT));
+        assert!(retryable_status(reqwest::StatusCode::TOO_MANY_REQUESTS));
+        assert!(retryable_status(reqwest::StatusCode::BAD_GATEWAY));
+        assert!(retryable_status(reqwest::StatusCode::SERVICE_UNAVAILABLE));
+        assert!(retryable_status(reqwest::StatusCode::GATEWAY_TIMEOUT));
+        assert!(retryable_status(reqwest::StatusCode::INTERNAL_SERVER_ERROR));
+
+        // Client errors cannot succeed on a repeat; retrying only burns the
+        // request's latency budget.
+        assert!(!retryable_status(reqwest::StatusCode::BAD_REQUEST));
+        assert!(!retryable_status(reqwest::StatusCode::UNAUTHORIZED));
+        assert!(!retryable_status(reqwest::StatusCode::NOT_FOUND));
+        assert!(!retryable_status(reqwest::StatusCode::OK));
     }
 
     fn sample_item_json(item_id: &str, role: &str, mime: &str) -> serde_json::Value {
@@ -2514,6 +2656,8 @@ mod mock_api_tests {
         let one = requests.clone();
         let edge = requests.clone();
         let dense = requests.clone();
+        let flaky = requests.clone();
+        let status = requests.clone();
         let pages = requests.clone();
         let fail2 = requests.clone();
         // The mock advertises its OWN /search as the next link's href: the
@@ -2656,6 +2800,40 @@ mod mock_api_tests {
                 }),
             )
             .route("/down/search", post(|| async { StatusCode::INTERNAL_SERVER_ERROR }))
+            // A 503 for the first request, then one item.
+            .route(
+                "/flaky/search",
+                post(move |body: Json<serde_json::Value>| {
+                    let r = flaky.clone();
+                    async move {
+                        let first = {
+                            let mut sent = r.lock().unwrap();
+                            sent.push(body.0);
+                            sent.len() == 1
+                        };
+                        if first {
+                            StatusCode::SERVICE_UNAVAILABLE.into_response()
+                        } else {
+                            Json(serde_json::json!({ "type": "FeatureCollection", "features": [item("a", 1.0)] }))
+                                .into_response()
+                        }
+                    }
+                }),
+            )
+            // Always the status in the path, for example `/status/503/search`.
+            .route(
+                "/status/{code}/search",
+                post(
+                    move |axum::extract::Path(code): axum::extract::Path<u16>,
+                          body: Json<serde_json::Value>| {
+                        let r = status.clone();
+                        async move {
+                            r.lock().unwrap().push(body.0);
+                            StatusCode::from_u16(code).unwrap()
+                        }
+                    },
+                ),
+            )
             .route("/odd/search", post(|| async { Json(serde_json::json!({ "hello": 1 })) }))
             .route(
                 "/pages/search",
@@ -3077,6 +3255,94 @@ mod mock_api_tests {
             dynamic.scope = SearchScope::new(&format!("{base}/down"), "sentinel", "visual", 1, 1);
         }
         assert!(source.get_tile(10, 163, 395).await.unwrap().is_none());
+    }
+
+    /// One 503 does not fail a search: the request goes out again.
+    #[tokio::test]
+    async fn a_search_is_sent_again_after_a_503() {
+        let (base, requests) = mock_api().await;
+
+        let assets = discover_assets(&format!("{base}/flaky"), "c", "visual", 1, None)
+            .await
+            .unwrap();
+
+        assert_eq!(assets.len(), 1);
+        assert_eq!(requests.lock().unwrap().len(), 2);
+    }
+
+    /// The per-tile search uses the same rule, inside its time budget.
+    #[tokio::test]
+    async fn a_tile_search_is_sent_again_after_a_503_only_inside_its_budget() {
+        let (base, requests) = mock_api().await;
+        let scope = SearchScope::new(&format!("{base}/flaky"), "c", "visual", 7, 7);
+
+        // No time left: the first request still runs, and nothing follows it.
+        let err = search_pages(&scope, [0.0; 4], std::time::Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("status 503"), "{err}");
+        assert_eq!(requests.lock().unwrap().len(), 1);
+
+        // `/flaky` now answers. Start again with a server that fails first.
+        let (base, requests) = mock_api().await;
+        let scope = SearchScope::new(&format!("{base}/flaky"), "c", "visual", 7, 7);
+        let outcome = search_pages(&scope, [0.0; 4], std::time::Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(outcome.assets.len(), 1);
+        assert_eq!(requests.lock().unwrap().len(), 2);
+    }
+
+    /// A status that can pass is tried 3 times. A status that cannot is final.
+    #[tokio::test]
+    async fn only_statuses_that_can_pass_are_sent_again() {
+        // (status, requests sent)
+        for (code, sent) in [(503, 3), (429, 3), (408, 3), (404, 1), (400, 1)] {
+            let (base, requests) = mock_api().await;
+            let err = discover_assets(&format!("{base}/status/{code}"), "c", "visual", 1, None)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(&format!("status {code}")), "{err}");
+            assert_eq!(requests.lock().unwrap().len(), sent, "status {code}");
+        }
+    }
+
+    /// A refused connection is tried 3 times, then reported.
+    #[tokio::test]
+    async fn a_refused_connection_is_reported_after_the_retries() {
+        // Bind a port and close it again, so nothing listens there.
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let started = std::time::Instant::now();
+
+        let err = discover_assets(&format!("http://127.0.0.1:{port}"), "c", "visual", 1, None)
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("stac api search failed"), "{err}");
+        // Two pauses: 100 ms, then 200 ms.
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(300),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// One asset covers the tile on paper, but its pixels are elsewhere. The
+    /// render has no visible pixel, so the tile is "no tile", not a blank PNG.
+    #[tokio::test]
+    async fn dynamic_single_asset_tile_outside_the_data_is_no_tile() {
+        let (base, _) = mock_api().await;
+        let source = StacSource::new(&config(&format!("{base}/one"), true))
+            .await
+            .unwrap();
+
+        // The same source has a tile where the fixture COG has data...
+        assert!(source.get_tile(10, 163, 395).await.unwrap().is_some());
+        // ...and none on the other side of the world.
+        assert!(source.get_tile(10, 900, 300).await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -3522,7 +3788,8 @@ max_total_items = 200
             .unwrap();
 
         assert_eq!(assets.len(), 2, "page one survives a later failure");
-        assert_eq!(requests.lock().unwrap().len(), 2);
+        // Page one, then page two 3 times: a 500 is sent again twice.
+        assert_eq!(requests.lock().unwrap().len(), 4);
     }
 
     #[tokio::test]
