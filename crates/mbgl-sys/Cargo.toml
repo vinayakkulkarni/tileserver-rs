@@ -28,8 +28,6 @@ libc = { workspace = true }
 
 [build-dependencies]
 cc = { workspace = true }
-cmake = { workspace = true }
-pkg-config = { workspace = true }
 ureq = { workspace = true, optional = true }
 tar = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
