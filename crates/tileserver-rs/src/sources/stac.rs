@@ -10,6 +10,7 @@ use std::sync::Arc;
 use crate::config::SourceConfig;
 use crate::error::{Result, TileServerError};
 use crate::sources::cog::CogSource;
+use crate::sources::search_cache::{self, SearchCache, SearchKey, SearchOutcome, SearchScope};
 use crate::sources::{TileData, TileFormat, TileMetadata, TileSource};
 
 /// MIME type for Cloud-Optimized GeoTIFF files.
@@ -61,14 +62,17 @@ pub struct StacSource {
 /// Configuration needed to re-query STAC for each incoming tile (Phase 2+).
 #[derive(Clone)]
 struct DynamicConfig {
-    /// STAC API root URL (same as static path).
-    api_url: String,
-    /// Collection id to search within.
-    collection: String,
-    /// Asset role used to pick the COG asset out of returned items.
-    asset_role: String,
-    /// Upper bound on items inspected per tile.
-    max_items: usize,
+    /// The catalogue query without the bbox: API root, collection, asset
+    /// role, page size (`max_items`) and the cap on items across all pages
+    /// (`max_total_items`).
+    ///
+    /// Built once here and cloned into a cache key per tile. Its strings are
+    /// `Arc<str>`, so that clone copies no text.
+    scope: SearchScope,
+    /// Hard cap on assets opened and rendered per tile (0 = unlimited).
+    mosaic_max_assets: usize,
+    /// Degrees added to each side of the tile bbox for the search (0 = none).
+    search_bbox_pad: f64,
     /// Base SourceConfig cloned into each ad-hoc [`CogSource`].
     template: SourceConfig,
 }
@@ -109,10 +113,18 @@ impl StacSource {
 
         let dynamic = if config.dynamic {
             Some(DynamicConfig {
-                api_url: api_url.to_string(),
-                collection: collection.to_string(),
-                asset_role: asset_role.to_string(),
-                max_items,
+                scope: SearchScope::new(
+                    api_url,
+                    collection,
+                    asset_role,
+                    max_items,
+                    // Unset means "one request": the cap is the page size.
+                    // Only a user who raises `max_total_items` above
+                    // `max_items` opts into pagination.
+                    config.max_total_items.unwrap_or(max_items),
+                ),
+                mosaic_max_assets: config.mosaic_max_assets,
+                search_bbox_pad: config.search_bbox_pad,
                 template: config.clone(),
             })
         } else {
@@ -192,71 +204,84 @@ impl StacSource {
         x: u32,
         y: u32,
     ) -> Result<Option<TileData>> {
+        // Honour the source's declared zoom window. Without this guard `minzoom`
+        // is TileJSON-advisory only on the dynamic path and a non-conforming
+        // client can drive a z0 request into a full continental fan-out the
+        // config never promised to serve.
+        //
+        // Placed before discovery so a rejected zoom issues no upstream
+        // `/search` at all.
+        if z < self.metadata.minzoom || z > self.metadata.maxzoom {
+            return Ok(None);
+        }
+
         let bbox = tile_to_wgs84_bbox(z, x, y);
-        // Query with a slightly padded bbox: provider footprints under-report
-        // the pixels their COGs actually hold at supercell edges, so an exact
-        // tile bbox drops a genuine contributor and leaves a horizontal band
-        // of void (see `SEARCH_BBOX_PAD_DEG`). Rendering below still uses the
-        // true `bbox`.
-        let search_bbox = pad_search_bbox(bbox);
-        let assets = match discover_assets_by_bbox(
-            &cfg.api_url,
-            &cfg.collection,
-            &cfg.asset_role,
-            cfg.max_items,
-            search_bbox,
-        )
-        .await
-        {
-            Ok(a) => a,
+        // Search a box that is `search_bbox_pad` degrees wider than the tile on
+        // each side. The pad is 0 unless the source sets it. Rendering and
+        // the mosaic cap below still use the true `bbox`.
+        let search_bbox = pad_search_bbox(bbox, cfg.search_bbox_pad);
+        let found = match search_for_tile(search_cache::global(), &cfg.scope, search_bbox).await {
+            Ok(found) => found,
             Err(e) => {
                 tracing::warn!(error = %e, z, x, y, "STAC bbox search failed; returning empty tile");
                 return Ok(None);
             }
         };
+        // The search result is shared with other tiles, so this borrows from
+        // it. No asset is cloned on this path.
+        let assets = found.assets_for(search_bbox);
 
         if assets.is_empty() {
             return Ok(None);
         }
 
+        // Bound how many assets this tile opens and renders at once. Any
+        // positive value below the fan-out keeps live COG handles (and the
+        // one-shot fallbacks past the byte budget) from scaling with the
+        // match count; `0` disables the cap. See
+        // [`SourceConfig::mosaic_max_assets`].
+        if cfg.mosaic_max_assets > 0 && assets.len() > cfg.mosaic_max_assets {
+            let kept = select_assets_for_cap(&assets, bbox, cfg.mosaic_max_assets);
+            tracing::debug!(
+                z,
+                x,
+                y,
+                candidates = assets.len(),
+                kept = kept.len(),
+                cap = cfg.mosaic_max_assets,
+                "mosaic fan-out capped"
+            );
+            if kept.len() == 1 {
+                return render_single_asset(assets[kept[0]], &cfg.template, z, x, y).await;
+            }
+            // Ranking yields indices, so neither this path nor `composite_mosaic`
+            // has to clone the kept assets.
+            let capped: Vec<&StacAsset> = kept.iter().map(|&i| assets[i]).collect();
+            return composite_mosaic(&capped, &cfg.template, z, x, y).await;
+        }
+
         if assets.len() == 1 {
-            return render_single_asset(&assets[0], &cfg.template, z, x, y).await;
+            return render_single_asset(assets[0], &cfg.template, z, x, y).await;
         }
 
         composite_mosaic(&assets, &cfg.template, z, x, y).await
     }
 }
 
-/// Padding applied to the tile bbox before the upstream `/search`, in degrees.
+/// Expand a search bbox by `pad` degrees on each side, clamped to valid
+/// WGS-84. A pad that is zero, negative or not finite changes nothing.
 ///
-/// Provider item bboxes are DECLARED envelopes and under-report the pixels a
-/// COG actually contains at supercell boundaries. Measured on
-/// `io-10m-annual-lulc` at the 48°N UTM latitude-band boundary (2026-11-12):
-///
-///   - `33T-2024` declares its north edge at lat 47.98783, but its pixels
-///     reach 48.00009 (raw COG scan, colormap, nodata transparent);
-///   - `33U-2024` declares its south edge at 47.96096, but its pixels only
-///     start at 47.99980.
-///
-/// A tile spanning 47.9899..48.0046 therefore matches `33U` alone, because
-/// `33T`'s declared bbox stops 0.002° short of the tile edge and bbox
-/// intersection drops it. The strip 47.9899..48.000 that `33T` really covers
-/// renders transparent: a full-width horizontal band that WIDENS with zoom,
-/// since the same ~0.01° sliver maps to more pixels at every level.
-///
-/// Only the search bbox is padded — rendering still uses the true tile bbox,
-/// so this can pull in extra candidates but can never enlarge the rendered
-/// area (a contributor with no real pixels there stays transparent).
-const SEARCH_BBOX_PAD_DEG: f64 = 0.02;
-
-/// Expand a search bbox by [`SEARCH_BBOX_PAD_DEG`], clamped to valid WGS-84.
+/// See [`SourceConfig::search_bbox_pad`] for when a source needs this.
 #[must_use]
-fn pad_search_bbox(bbox: [f64; 4]) -> [f64; 4] {
+fn pad_search_bbox(bbox: [f64; 4], pad: f64) -> [f64; 4] {
+    if !pad.is_finite() || pad <= 0.0 {
+        return bbox;
+    }
     [
-        (bbox[0] - SEARCH_BBOX_PAD_DEG).max(-180.0),
-        (bbox[1] - SEARCH_BBOX_PAD_DEG).max(-90.0),
-        (bbox[2] + SEARCH_BBOX_PAD_DEG).min(180.0),
-        (bbox[3] + SEARCH_BBOX_PAD_DEG).min(90.0),
+        (bbox[0] - pad).max(-180.0),
+        (bbox[1] - pad).max(-90.0),
+        (bbox[2] + pad).min(180.0),
+        (bbox[3] + pad).min(90.0),
     ]
 }
 
@@ -292,10 +317,7 @@ async fn search_assets(
     body: &serde_json::Value,
     asset_role: &str,
 ) -> Result<Vec<StacAsset>> {
-    let client = reqwest::Client::builder()
-        .user_agent("tileserver-rs/stac")
-        .build()
-        .map_err(|e| TileServerError::StacError(format!("failed to create HTTP client: {e}")))?;
+    let client = stac_client()?;
     let response = client
         .post(build_search_url(api_url))
         .json(body)
@@ -313,6 +335,34 @@ async fn search_assets(
         .await
         .map_err(|e| TileServerError::StacError(format!("failed to parse stac response: {e}")))?;
     extract_assets_from_item_collection(&body, asset_role)
+}
+
+/// Shared HTTP client for STAC searches.
+///
+/// Built once, on first use. Constructing a client per search forced a fresh
+/// TLS handshake on every tile, which the dynamic path paid for each time.
+///
+/// The `timeout` bounds a stuck upstream: without it a hung catalogue could
+/// hold a tile request open indefinitely. It is a whole-request timeout, so it
+/// covers connect, TLS and body read together.
+static STAC_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+
+/// Upper bound on a single STAC HTTP request.
+const STAC_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Get the process-wide STAC client, building it on first call.
+fn stac_client() -> Result<&'static reqwest::Client> {
+    if let Some(client) = STAC_CLIENT.get() {
+        return Ok(client);
+    }
+    let built = reqwest::Client::builder()
+        .user_agent("tileserver-rs/stac")
+        .timeout(STAC_REQUEST_TIMEOUT)
+        .build()
+        .map_err(|e| TileServerError::StacError(format!("failed to create HTTP client: {e}")))?;
+    // A concurrent first call may win the race; `get_or_init` keeps whichever
+    // lands first and drops the other. Both are equivalent.
+    Ok(STAC_CLIENT.get_or_init(|| built))
 }
 
 /// Build the STAC API search endpoint URL from a base API URL.
@@ -366,6 +416,110 @@ pub fn extract_assets_from_item_collection(
     Ok(assets)
 }
 
+/// Canonicalise an S3 asset href to a single host form.
+///
+/// The same object is frequently reachable under two equivalent S3 URL
+/// shapes: the *virtual-hosted* form
+/// (`https://<bucket>.s3.<region>.amazonaws.com/<key>`) and the *path-style*
+/// form (`https://s3.<region>.amazonaws.com/<bucket>/<key>`). A STAC API may
+/// return either form for the same asset, and the same COG can appear under
+/// both across a catalogue.
+///
+/// Downstream the href is used as a cache key (dataset cache, tile cache), so
+/// two spellings of one object become two cache entries: double the open
+/// handles for one COG, and no reuse between them. Canonicalising the href the
+/// moment it enters a [`StacAsset`] guarantees the same COG always maps to the
+/// same key, on every tile, in every viewport, across sessions.
+///
+/// The rewrite is deterministic and targeted: only path-style S3 HTTPS URLs
+/// whose host is exactly `s3[.<region>].amazonaws.com` are converted to the
+/// virtual-hosted form. Every other URL — including virtual-hosted S3 URLs and
+/// non-S3 hosts — is returned unchanged, so this is a no-op for catalogues
+/// that already use one consistent form.
+///
+/// A URL is also left unchanged when the rewrite would stop it from working:
+///
+/// - The bucket name is not a single DNS label (it has a dot, an upper-case
+///   letter or an underscore). The S3 wildcard certificate covers one label
+///   only, so `my.bucket.s3.<region>.amazonaws.com` fails TLS verification.
+/// - The URL is presigned. The signature covers the host, so a new host makes
+///   S3 reject the request.
+/// - The URL has a port or user info, which the virtual-hosted form built here
+///   does not carry.
+#[must_use]
+pub(crate) fn canonicalize_asset_href(href: &str) -> String {
+    // This runs once per asset per tile. Almost no href is a path-style S3
+    // URL, so reject the common case before paying for a URL parse.
+    if !href.starts_with("https://s3.") {
+        return href.to_string();
+    }
+    let Ok(url) = url::Url::parse(href) else {
+        return href.to_string();
+    };
+    if url.port().is_some() || !url.username().is_empty() || url.password().is_some() {
+        return href.to_string();
+    }
+    if url.query_pairs().any(|(name, _)| is_signature_param(&name)) {
+        return href.to_string();
+    }
+    let Some(host) = url.host_str() else {
+        return href.to_string();
+    };
+    // Only `s3.amazonaws.com` / `s3.<region>.amazonaws.com` are path-style hosts.
+    let is_path_style_s3 =
+        host == "s3.amazonaws.com" || (host.starts_with("s3.") && host.ends_with(".amazonaws.com"));
+    if !is_path_style_s3 {
+        return href.to_string();
+    }
+    // Split the first path segment (the bucket) from the object key. An empty
+    // bucket or key means the URL is not a well-formed path-style S3 URL, so
+    // leave it untouched rather than mangling it.
+    let path = url.path().trim_start_matches('/');
+    let Some((bucket, key)) = path.split_once('/') else {
+        return href.to_string();
+    };
+    if key.is_empty() || !is_virtual_hostable_bucket(bucket) {
+        return href.to_string();
+    }
+    // `s3.<region>.amazonaws.com` -> `<bucket>.s3.<region>.amazonaws.com`.
+    // For the region-less `s3.amazonaws.com`, keep it region-less:
+    // `<bucket>.s3.amazonaws.com`.
+    let suffix = host.strip_prefix("s3.").unwrap_or(host);
+    let mut out = format!("https://{bucket}.s3.{suffix}/{key}");
+    // `url.path()` drops the query and fragment, so re-attach them: a signed
+    // or versioned URL must keep them or the rewrite would corrupt it.
+    if let Some(query) = url.query() {
+        out.push('?');
+        out.push_str(query);
+    }
+    if let Some(fragment) = url.fragment() {
+        out.push('#');
+        out.push_str(fragment);
+    }
+    out
+}
+
+/// Whether `bucket` can be the first label of a virtual-hosted S3 host.
+///
+/// It must be one DNS label: 3 to 63 characters from `a-z`, `0-9` and `-`,
+/// with a letter or digit at each end. A dot is the important exclusion: the
+/// S3 certificate is `*.s3.<region>.amazonaws.com`, and a wildcard matches one
+/// label, so a dotted bucket fails TLS verification in the virtual-hosted form
+/// while its path-style URL works.
+fn is_virtual_hostable_bucket(bucket: &str) -> bool {
+    let bytes = bucket.as_bytes();
+    let is_alnum = |b: &u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    (3..=63).contains(&bytes.len())
+        && bytes.first().is_some_and(is_alnum)
+        && bytes.last().is_some_and(is_alnum)
+        && bytes.iter().all(|b| is_alnum(b) || *b == b'-')
+}
+
+/// Whether a query parameter marks a presigned S3 URL (SigV4 or SigV2).
+fn is_signature_param(name: &str) -> bool {
+    name.eq_ignore_ascii_case("X-Amz-Signature") || name == "Signature"
+}
+
 /// Extract a single COG asset from a typed [`stac::Item`], first by
 /// `asset_role`, then by COG/GeoTIFF MIME type.
 ///
@@ -383,7 +537,7 @@ pub fn extract_cog_asset_from_item(item: &stac::Item, asset_role: &str) -> Optio
 
     Some(StacAsset {
         id: item.id.clone(),
-        href: asset.href.clone(),
+        href: canonicalize_asset_href(&asset.href),
         bbox,
         title: asset.title.clone().unwrap_or_else(|| {
             if item.id.is_empty() {
@@ -467,6 +621,83 @@ pub fn compute_merged_bounds(assets: &[StacAsset]) -> Option<[f64; 4]> {
     Some(merged)
 }
 
+/// Select up to `max` assets for a tile, most-relevant-first.
+///
+/// Used by the mosaic fan-out cap to keep a low-zoom tile's live COG handles
+/// bounded (see [`SourceConfig::mosaic_max_assets`]). Ranking is deliberately
+/// simple and local -- no extra network calls:
+///
+/// 1. Drop assets whose footprint does not intersect the tile at all (a STAC
+///    bbox search can return an item whose *declared* bbox only grazes the
+///    tile).
+/// 2. Sort by the area of the asset's intersection with the tile, descending:
+///    the contributors that cover most of the tile win, so the composite is
+///    as complete as it can be within the cap.
+/// 3. Break ties by the input order (which already reflects the collection's
+///    own ranking / pixel-selection priority), so a deterministic choice is
+///    made and the highest-priority contributor is preferred.
+///
+/// If no asset intersects (which should not happen for a bbox-matched result
+/// set), fall back to the first `max` assets in input order so a tile is never
+/// rendered empty purely because of this filter.
+#[must_use]
+fn rank_assets_for_tile<A: std::borrow::Borrow<StacAsset>>(
+    assets: &[A],
+    tile_bbox: [f64; 4],
+    max: usize,
+) -> Vec<usize> {
+    let mut scored: Vec<(f64, usize)> = assets
+        .iter()
+        .enumerate()
+        .map(|(i, a)| (bbox_intersection_area(a.borrow().bbox, tile_bbox), i))
+        .filter(|(area, _)| *area > 0.0)
+        .collect();
+
+    if scored.is_empty() {
+        return (0..assets.len().min(max)).collect();
+    }
+
+    // Sort by area desc, then by original index asc (stable priority order).
+    // `total_cmp` is a total order, so there is no "incomparable" case to fall
+    // back on. (A NaN area cannot reach here: the `> 0.0` filter above drops
+    // it, since `NaN > 0.0` is false.)
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    scored.into_iter().take(max).map(|(_, i)| i).collect()
+}
+
+/// Pick at most `max` assets by tile overlap, returned in **input order**.
+///
+/// `rank_assets_for_tile` decides *which* assets survive the cap, best overlap
+/// first. The composite must not inherit that order: with
+/// `pixel_selection = "first"` the order of the slice IS the paint priority, so
+/// handing back area-ranked assets would silently change which scene wins an
+/// overlap. Restoring input order keeps `first` behaving exactly as it did
+/// before the cap existed.
+fn select_assets_for_cap<A: std::borrow::Borrow<StacAsset>>(
+    assets: &[A],
+    tile_bbox: [f64; 4],
+    max: usize,
+) -> Vec<usize> {
+    let mut kept = rank_assets_for_tile(assets, tile_bbox, max);
+    kept.sort_unstable();
+    kept
+}
+
+/// Area of the intersection of two WGS-84 bboxes, in square degrees.
+///
+/// Returns `0.0` for disjoint (or merely touching) boxes, so callers can use
+/// `> 0.0` as an overlap test.
+fn bbox_intersection_area(a: [f64; 4], b: [f64; 4]) -> f64 {
+    let west = a[0].max(b[0]);
+    let south = a[1].max(b[1]);
+    let east = a[2].min(b[2]);
+    let north = a[3].min(b[3]);
+    let w = (east - west).max(0.0);
+    let h = (north - south).max(0.0);
+    w * h
+}
+
 /// Returns `true` if the MIME type indicates a COG or GeoTIFF file.
 #[must_use]
 pub fn is_cog_mime_type(mime: &str) -> bool {
@@ -502,8 +733,35 @@ pub fn tile_to_wgs84_bbox(z: u8, x: u32, y: u32) -> [f64; 4] {
 
 /// Phase 2: search the STAC API for items intersecting a bbox.
 ///
-/// Same wire format as [`discover_assets`] but injects `bbox` and drops
-/// the `limit` if the caller wants unbounded results.
+/// Same wire format as [`discover_assets`] but injects `bbox` and paginates
+/// the result set.
+///
+/// # Why pagination matters
+///
+/// A STAC `/search` response is a **single page**: the API returns at most
+/// `limit` items plus a `links[rel="next"]` entry describing how to fetch the
+/// following page. Dense spatial-grid collections (e.g. many small per-tile
+/// COGs) routinely match far more items than one page holds — a low-zoom tile
+/// can intersect hundreds of them. Fetching only the first page renders a
+/// sparse scatter of footprints with transparent gaps that grow as the tile
+/// covers more items.
+///
+/// The `next` link is followed as the spec defines it: a link carrying a
+/// `body` is POSTed back (merged onto the original request when `merge` is
+/// `true`), otherwise its `href` is requested with the link's `method` (GET by
+/// default). Catalogues spell the cursor differently — Earth Search puts it at
+/// `body.next` — and none of that matters here, because the whole link is
+/// treated as the next request rather than inspected for a particular key.
+///
+/// This function therefore follows `next` links until either the collection
+/// is exhausted for this bbox or `max_total_items` is reached, whichever
+/// comes first. `max_items` is the **page size** (each request's `limit`);
+/// `max_total_items` bounds the total fetched so a single tile cannot spawn
+/// an unbounded number of remote COG opens.
+///
+/// This function sends the search for exactly `bbox` and does not use the
+/// search cache. The per-tile path goes through [`search_for_tile`], which
+/// shares searches between tiles.
 ///
 /// # Errors
 ///
@@ -513,9 +771,406 @@ pub async fn discover_assets_by_bbox(
     collection: &str,
     asset_role: &str,
     max_items: usize,
+    max_total_items: usize,
     bbox: [f64; 4],
 ) -> Result<Vec<StacAsset>> {
-    discover_assets(api_url, collection, asset_role, max_items, Some(bbox)).await
+    let scope = SearchScope::new(api_url, collection, asset_role, max_items, max_total_items);
+    search_pages(&scope, bbox, STAC_SEARCH_BUDGET)
+        .await
+        .map(|outcome| outcome.assets)
+}
+
+/// The search result one tile reads its assets from.
+struct TileSearch {
+    /// Shared with every tile that used the same search.
+    outcome: Arc<SearchOutcome>,
+    /// `true` when the search covered a whole grid cell, so it can hold
+    /// assets that do not touch this tile.
+    covers_cell: bool,
+}
+
+impl TileSearch {
+    /// The assets for the tile with bbox `tile_bbox`, in catalogue order.
+    fn assets_for(&self, tile_bbox: [f64; 4]) -> Vec<&StacAsset> {
+        self.outcome
+            .assets
+            .iter()
+            .filter(|asset| !self.covers_cell || bboxes_touch(asset.bbox, tile_bbox))
+            .collect()
+    }
+}
+
+/// Find the catalogue items for one tile, sharing searches between tiles.
+///
+/// A tile smaller than one grid cell searches the whole cell, so its
+/// neighbours in that cell reuse the result and a viewport of small tiles
+/// costs a few upstream requests, not one per tile. The cell result is used
+/// only when it is complete. A result that the item limit cut off can miss
+/// the items this tile needs, so the tile then searches its exact bbox, which
+/// is what happens without the cache, and the source is marked so that later
+/// tiles skip the cell search for a while.
+///
+/// A tile at least one cell wide searches its exact bbox. Either way the
+/// search goes through `cache`, so concurrent requests for one box send one
+/// upstream request.
+///
+/// A tile never gets fewer assets this way than from a search of its own
+/// bbox. It can get more: the cell result is filtered by each asset's bbox,
+/// and a catalogue matches on the item geometry, which can be smaller.
+async fn search_for_tile(
+    cache: &SearchCache,
+    scope: &SearchScope,
+    bbox: [f64; 4],
+) -> std::result::Result<TileSearch, Arc<TileServerError>> {
+    if search_cache::shares_a_grid_cell(bbox) && !cache.cells_are_truncated(scope) {
+        let cell = search_cache::grid_aligned_bbox(bbox);
+        let outcome = cached_search(cache, scope, cell).await?;
+        if outcome.complete {
+            return Ok(TileSearch {
+                outcome,
+                covers_cell: true,
+            });
+        }
+        cache.mark_cells_truncated(scope).await;
+    }
+    Ok(TileSearch {
+        outcome: cached_search(cache, scope, bbox).await?,
+        covers_cell: false,
+    })
+}
+
+/// Search exactly `bbox`, through the cache.
+async fn cached_search(
+    cache: &SearchCache,
+    scope: &SearchScope,
+    bbox: [f64; 4],
+) -> std::result::Result<Arc<SearchOutcome>, Arc<TileServerError>> {
+    cache
+        .get_or_search(SearchKey::new(scope, bbox), || {
+            search_pages(scope, bbox, STAC_SEARCH_BUDGET)
+        })
+        .await
+}
+
+/// Whether two WGS-84 bboxes overlap or share an edge.
+///
+/// This is the test a catalogue applies to a bbox search, so it keeps an asset
+/// that only touches the tile edge. An asset bbox that crosses the
+/// antimeridian has its west edge greater than its east edge. A bbox with a
+/// non-finite value cannot be tested, so the asset is kept.
+fn bboxes_touch(asset: [f64; 4], tile: [f64; 4]) -> bool {
+    if !asset.iter().chain(tile.iter()).all(|v| v.is_finite()) {
+        return true;
+    }
+    let lat = asset[1] <= tile[3] && asset[3] >= tile[1];
+    let lon = if asset[0] <= asset[2] {
+        asset[0] <= tile[2] && asset[2] >= tile[0]
+    } else {
+        tile[2] >= asset[0] || tile[0] <= asset[2]
+    };
+    lat && lon
+}
+
+/// Upper bound on the time one bbox search may take, all pages included.
+///
+/// Each request has its own timeout ([`STAC_REQUEST_TIMEOUT`]), but a search
+/// that follows `next` links makes up to [`MAX_PAGES`] requests one after the
+/// other. Without a bound on the whole search, a slow catalogue could hold one
+/// tile for many minutes. When the budget runs out, the pages already fetched
+/// are used.
+const STAC_SEARCH_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Run one bbox search against the catalogue, following `next` links.
+///
+/// The outcome is `complete` only when the catalogue shows that it has no
+/// more items for the bbox: the last page is shorter than the page size and
+/// has no `next` link. A full last page, the item cap, the page limit, the
+/// time budget and a failed page all leave it incomplete.
+async fn search_pages(
+    scope: &SearchScope,
+    bbox: [f64; 4],
+    budget: std::time::Duration,
+) -> Result<SearchOutcome> {
+    let (collection, asset_role) = (scope.collection(), scope.asset_role());
+    let (max_items, max_total_items) = (scope.max_items(), scope.max_total_items());
+    let started = std::time::Instant::now();
+    let mut complete = false;
+    let search_url = build_search_url(scope.api_url());
+    let client = stac_client()?;
+
+    // Page size: at least 1, never more than the total cap.
+    let page_size = max_items.max(1).min(max_total_items.max(1));
+
+    // The body of the first request. It is also the base a `merge: true` next
+    // link is merged onto, and the body resent for POST `next` links that
+    // carry an href but no body of their own.
+    let initial_body = serde_json::json!({
+        "collections": [collection],
+        "bbox": bbox,
+        "limit": page_size
+    });
+
+    let mut assets: Vec<StacAsset> = Vec::new();
+    // `None` = first request; `Some(_)` = follow the previous `next` link.
+    let mut next: Option<NextPage> = None;
+    let mut pages = 0usize;
+    // Items the catalogue returned so far, before the asset-role filter.
+    let mut fetched = 0usize;
+    // Guards against a `next` link that points back at a request already made
+    // (some APIs echo an unchanged link). Any real cursor changes the payload.
+    let mut seen: Vec<String> = Vec::new();
+
+    loop {
+        // Hard stop, so a malformed catalogue cannot spin forever even when
+        // every page looks distinct.
+        if pages >= MAX_PAGES {
+            tracing::warn!(
+                pages,
+                "stac pagination hit the page limit; using partial result set"
+            );
+            break;
+        }
+
+        // The first request always runs. Later pages run only while the
+        // budget for the whole search has time left.
+        let remaining = budget.saturating_sub(started.elapsed());
+        if pages > 0 && remaining.is_zero() {
+            tracing::warn!(
+                pages,
+                budget_secs = budget.as_secs(),
+                "stac pagination ran out of time; using partial result set"
+            );
+            break;
+        }
+        let request_timeout = if pages == 0 {
+            STAC_REQUEST_TIMEOUT
+        } else {
+            remaining.min(STAC_REQUEST_TIMEOUT)
+        };
+
+        let request = match &next {
+            None => client.post(&search_url).json(&initial_body),
+            Some(NextPage::Body { href, body, merge }) => {
+                let payload = if *merge {
+                    merge_bodies(&initial_body, body)
+                } else {
+                    body.clone()
+                };
+                // Post where the link says to; fall back to the catalog's
+                // `/search` when it carries no href.
+                client
+                    .post(href.as_deref().unwrap_or(search_url.as_str()))
+                    .json(&payload)
+            }
+            Some(NextPage::Href { href, method }) => {
+                if *method == reqwest::Method::POST {
+                    // A POST `next` link with an href but no body still needs a
+                    // body: resend the search that produced it.
+                    client
+                        .request(method.clone(), href.as_str())
+                        .json(&initial_body)
+                } else {
+                    client.request(method.clone(), href.as_str())
+                }
+            }
+        }
+        .header(
+            reqwest::header::ACCEPT,
+            "application/geo+json, application/json",
+        )
+        .timeout(request_timeout);
+
+        let response = match request.send().await {
+            Ok(response) => response,
+            // Same rule as a bad status below: the first page is fatal, a
+            // later page keeps what the search already has.
+            Err(e) if pages > 0 => {
+                tracing::warn!(
+                    error = %e,
+                    pages,
+                    "stac pagination request failed; using partial result set"
+                );
+                break;
+            }
+            Err(e) => {
+                return Err(TileServerError::StacError(format!(
+                    "stac bbox search failed: {e}"
+                )));
+            }
+        };
+
+        if !response.status().is_success() {
+            // A failure on the FIRST page is fatal; a failure mid-pagination
+            // keeps what we already have rather than blanking the tile.
+            if pages == 0 {
+                return Err(TileServerError::StacError(format!(
+                    "stac api returned status {}",
+                    response.status()
+                )));
+            }
+            tracing::warn!(
+                status = %response.status(),
+                pages,
+                "stac pagination stopped early; using partial result set"
+            );
+            break;
+        }
+
+        let body: serde_json::Value = response.json().await.map_err(|e| {
+            TileServerError::StacError(format!("failed to parse stac response: {e}"))
+        })?;
+
+        let page_assets = extract_assets_from_item_collection(&body, asset_role)?;
+        // Compare the RAW feature count to the page size. Counting assets after
+        // the role filter makes a full page look short whenever some items lack
+        // the requested `asset_role`, which would stop paging early.
+        let raw_features = body
+            .get("features")
+            .and_then(|f| f.as_array())
+            .map_or(0, Vec::len);
+        assets.extend(page_assets);
+        pages += 1;
+        fetched += raw_features;
+
+        // Stop when the total cap is reached. The cap counts the items the
+        // catalogue returned, not the assets kept after the role filter. If it
+        // counted assets, a full page with one item that lacks the role would
+        // start a second request although `max_total_items` was never raised.
+        let upcoming = next_page_request(&body);
+        // The catalogue has no more items for this bbox when the page is
+        // short and names no next page.
+        let exhausted = raw_features < page_size && upcoming.is_none();
+        if fetched >= max_total_items {
+            complete = exhausted && assets.len() <= max_total_items;
+            assets.truncate(max_total_items);
+            break;
+        }
+        // A short page ends the search.
+        if raw_features < page_size {
+            complete = exhausted;
+            break;
+        }
+
+        let Some(upcoming) = upcoming else {
+            break;
+        };
+        // Refuse to repeat a request already sent: a `next` link that loops
+        // back to the same href or body would otherwise never terminate.
+        let signature = upcoming.signature();
+        if seen.contains(&signature) {
+            tracing::debug!(pages, "stac pagination repeated a request; stopping");
+            break;
+        }
+        seen.push(signature);
+        next = Some(upcoming);
+    }
+
+    Ok(SearchOutcome { assets, complete })
+}
+
+/// Upper bound on pages followed per tile, so a misbehaving catalogue cannot
+/// keep one request alive indefinitely.
+const MAX_PAGES: usize = 32;
+
+/// How to fetch the page after the one just received.
+///
+/// The STAC API spec models continuation as a link: the client either POSTs the
+/// link's `body` (`merge: true` joins it onto the original request, `false`
+/// replaces it) or follows `href` with `method` (GET by default).
+#[derive(Debug)]
+enum NextPage {
+    /// POST this body, to the link's `href` when it has one, else the
+    /// catalog's `/search`. The spec says to use the link's `href`; the two
+    /// coincide on Earth Search but need not in general.
+    Body {
+        href: Option<String>,
+        body: serde_json::Value,
+        merge: bool,
+    },
+    /// Follow `href` with `method`.
+    Href {
+        href: String,
+        method: reqwest::Method,
+    },
+}
+
+impl NextPage {
+    /// Stable identity of the request this page would produce, used to detect
+    /// a `next` link that points back at a page already fetched.
+    fn signature(&self) -> String {
+        match self {
+            Self::Body { href, body, merge } => {
+                format!(
+                    "body:{merge}:{}:{}",
+                    href.as_deref().unwrap_or_default(),
+                    serde_json::to_string(body).unwrap_or_default()
+                )
+            }
+            Self::Href { href, method } => format!("href:{method}:{href}"),
+        }
+    }
+}
+
+/// Read the `next` link of a STAC response as a followable request.
+///
+/// Handles both shapes seen in the wild: a link carrying a `body` (Earth Search
+/// sends the whole next search with its cursor under `body.next`), and a link
+/// carrying only an `href` (and optionally a `method`) to follow.
+///
+/// Returns `None` when there is no `next` link, or when the link cannot be
+/// turned into a request — a bare href-less, body-less link would otherwise
+/// stop the loop only by accident.
+fn next_page_request(body: &serde_json::Value) -> Option<NextPage> {
+    let links = body.get("links")?.as_array()?;
+    let next = links
+        .iter()
+        .find(|l| l.get("rel").and_then(|r| r.as_str()) == Some("next"))?;
+
+    // Shape 1: the link carries the whole next request body.
+    if let Some(payload) = next.get("body").filter(|b| b.is_object()) {
+        return Some(NextPage::Body {
+            href: next
+                .get("href")
+                .and_then(|h| h.as_str())
+                .filter(|h| !h.is_empty())
+                .map(str::to_string),
+            body: payload.clone(),
+            merge: next
+                .get("merge")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+        });
+    }
+
+    // Shape 2: the link carries an href (and possibly a method) to follow.
+    let href = next.get("href").and_then(|h| h.as_str())?;
+    if href.is_empty() {
+        return None;
+    }
+    let method = next
+        .get("method")
+        .and_then(|m| m.as_str())
+        .and_then(|m| reqwest::Method::from_bytes(m.to_ascii_uppercase().as_bytes()).ok())
+        .unwrap_or(reqwest::Method::GET);
+    Some(NextPage::Href {
+        href: href.to_string(),
+        method,
+    })
+}
+
+/// Shallow-merge `overrides` onto `base`, returning a new object.
+///
+/// A STAC `next` link with `merge: true` means "keep the original request and
+/// change only what this body names". Top-level keys in `overrides` win; keys
+/// only in `base` are kept.
+fn merge_bodies(base: &serde_json::Value, overrides: &serde_json::Value) -> serde_json::Value {
+    let mut merged = base.clone();
+    if let (Some(target), Some(src)) = (merged.as_object_mut(), overrides.as_object()) {
+        for (k, v) in src {
+            target.insert(k.clone(), v.clone());
+        }
+    }
+    merged
 }
 
 // `to_gdal_cog_path` lives in the non-feature-gated `sources` module so that
@@ -575,7 +1230,13 @@ fn asset_cog_config(template: &SourceConfig, href: &str) -> SourceConfig {
         asset_role: template.asset_role.clone(),
         dynamic: false,
         max_items: template.max_items,
+        // Stays `None` when unset: this is a template that may itself be
+        // resolved later, so resolving `max_items` here would silently turn an
+        // opt-out into an opt-in.
+        max_total_items: template.max_total_items,
         stac_bbox: template.stac_bbox,
+        mosaic_max_assets: template.mosaic_max_assets,
+        search_bbox_pad: template.search_bbox_pad,
         pixel_selection: template.pixel_selection,
         tile_path_template: None,
         tms: false,
@@ -674,7 +1335,7 @@ async fn render_single_asset(
 /// asset decode failures are *not* propagated — they are logged and
 /// the asset is dropped from the composite.
 async fn composite_mosaic(
-    assets: &[StacAsset],
+    assets: &[&StacAsset],
     template: &SourceConfig,
     z: u8,
     x: u32,
@@ -746,17 +1407,20 @@ fn composite_rendered(
 ///   assets with no metadata at the end (treated as worst case so an
 ///   explicitly-clear asset always wins over an unlabelled one).
 /// - All other methods: preserve input order (STAC's own ranking).
-fn order_assets_for_method(
-    assets: &[StacAsset],
+fn order_assets_for_method<'a>(
+    assets: &[&'a StacAsset],
     method: crate::config::PixelSelectionMethod,
-) -> Vec<StacAsset> {
+) -> Vec<&'a StacAsset> {
     use crate::config::PixelSelectionMethod;
-    let mut out = assets.to_vec();
+    // Only the references are copied; the assets themselves stay put.
+    let mut out: Vec<&StacAsset> = assets.to_vec();
     if method == PixelSelectionMethod::LowestCloudCover {
         out.sort_by(|a, b| {
+            // `total_cmp` keeps this a total order: a NaN cloud cover sorts as
+            // the worst value, matching how `None` is already treated.
             let ak = a.cloud_cover.unwrap_or(f64::INFINITY);
             let bk = b.cloud_cover.unwrap_or(f64::INFINITY);
-            ak.partial_cmp(&bk).unwrap_or(std::cmp::Ordering::Equal)
+            ak.total_cmp(&bk)
         });
     }
     out
@@ -922,6 +1586,109 @@ mod tests {
     fn test_is_stac_api_url_false() {
         assert!(!is_stac_api_url("/local/path"));
         assert!(!is_stac_api_url("s3://bucket/path"));
+    }
+
+    #[test]
+    fn test_canonicalize_asset_href_path_style_to_virtual_hosted() {
+        // The two spellings of the same object must collapse to ONE form.
+        let path_style = "https://s3.us-west-2.amazonaws.com/io-10m-annual-lulc/36U_2023.tif";
+        let virtual_hosted = "https://io-10m-annual-lulc.s3.us-west-2.amazonaws.com/36U_2023.tif";
+        assert_eq!(canonicalize_asset_href(path_style), virtual_hosted);
+        // Idempotent: canonicalising the canonical form is a no-op.
+        assert_eq!(canonicalize_asset_href(virtual_hosted), virtual_hosted);
+    }
+
+    #[test]
+    fn test_canonicalize_asset_href_regionless() {
+        assert_eq!(
+            canonicalize_asset_href("https://s3.amazonaws.com/bucket/key.tif"),
+            "https://bucket.s3.amazonaws.com/key.tif"
+        );
+    }
+
+    #[test]
+    fn test_canonicalize_asset_href_leaves_non_path_style_untouched() {
+        // Virtual-hosted S3 host (no `s3.` prefix on the host).
+        let vh = "https://io-10m-annual-lulc.s3.us-west-2.amazonaws.com/36U_2023.tif";
+        assert_eq!(canonicalize_asset_href(vh), vh);
+        // Non-S3 hosts are never rewritten.
+        for href in [
+            "https://example.com/cog.tif",
+            "https://storage.googleapis.com/bucket/cog.tif",
+            "http://s3.us-west-2.amazonaws.com/bucket/key.tif",
+            "/vsicurl/https://s3.us-west-2.amazonaws.com/bucket/key.tif",
+            "s3://bucket/key.tif",
+        ] {
+            assert_eq!(canonicalize_asset_href(href), href, "unchanged: {href}");
+        }
+    }
+
+    #[test]
+    fn test_canonicalize_asset_href_malformed_path_style_untouched() {
+        // No bucket/key boundary, or empty bucket, must not be mangled.
+        for href in [
+            "https://s3.us-west-2.amazonaws.com",
+            "https://s3.us-west-2.amazonaws.com/",
+            "https://s3.us-west-2.amazonaws.com/bucketonly",
+        ] {
+            assert_eq!(canonicalize_asset_href(href), href, "unchanged: {href}");
+        }
+    }
+
+    #[test]
+    fn test_canonicalize_asset_href_preserves_query_and_fragment() {
+        // A versioned URL must survive the rewrite intact: the query is part of
+        // the object's identity, so dropping it would address the wrong object.
+        // `Url::path()` excludes both, so this guards the re-attachment.
+        assert_eq!(
+            canonicalize_asset_href(
+                "https://s3.us-west-2.amazonaws.com/bucket/key.tif?versionId=v1&partNumber=2"
+            ),
+            "https://bucket.s3.us-west-2.amazonaws.com/key.tif?versionId=v1&partNumber=2"
+        );
+        assert_eq!(
+            canonicalize_asset_href("https://s3.us-west-2.amazonaws.com/bucket/key.tif#frag"),
+            "https://bucket.s3.us-west-2.amazonaws.com/key.tif#frag"
+        );
+    }
+
+    #[test]
+    fn test_canonicalize_asset_href_keeps_buckets_that_are_not_one_dns_label() {
+        // `my.bucket.s3.us-west-2.amazonaws.com` does not match the S3 wildcard
+        // certificate, so the path-style URL is the only one that works.
+        for href in [
+            "https://s3.us-west-2.amazonaws.com/my.bucket/key.tif",
+            "https://s3.amazonaws.com/data.example.org/a/b.tif",
+            "https://s3.us-west-2.amazonaws.com/MyBucket/key.tif",
+            "https://s3.us-west-2.amazonaws.com/my_bucket/key.tif",
+            "https://s3.us-west-2.amazonaws.com/-bucket/key.tif",
+            "https://s3.us-west-2.amazonaws.com/bucket-/key.tif",
+            "https://s3.us-west-2.amazonaws.com/ab/key.tif",
+        ] {
+            assert_eq!(canonicalize_asset_href(href), href, "unchanged: {href}");
+        }
+    }
+
+    #[test]
+    fn test_canonicalize_asset_href_keeps_presigned_urls() {
+        // The signature covers the host. A rewritten host gives HTTP 403.
+        for href in [
+            "https://s3.us-west-2.amazonaws.com/bucket/key.tif?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-SignedHeaders=host&X-Amz-Signature=abc123",
+            "https://s3.us-west-2.amazonaws.com/bucket/key.tif?x-amz-signature=abc123",
+            "https://s3.amazonaws.com/bucket/key.tif?AWSAccessKeyId=AKIA&Expires=1&Signature=abc",
+        ] {
+            assert_eq!(canonicalize_asset_href(href), href, "unchanged: {href}");
+        }
+    }
+
+    #[test]
+    fn test_canonicalize_asset_href_keeps_port_and_user_info() {
+        for href in [
+            "https://s3.us-west-2.amazonaws.com:8443/bucket/key.tif",
+            "https://user:pw@s3.us-west-2.amazonaws.com/bucket/key.tif",
+        ] {
+            assert_eq!(canonicalize_asset_href(href), href, "unchanged: {href}");
+        }
     }
 
     #[test]
@@ -1412,12 +2179,13 @@ mod tests {
 
     #[test]
     fn test_order_assets_for_method_first_preserves_order() {
-        let assets = vec![
+        let assets = [
             make_asset_with_cloud_cover("a", Some(50.0)),
             make_asset_with_cloud_cover("b", Some(10.0)),
             make_asset_with_cloud_cover("c", Some(30.0)),
         ];
-        let ordered = order_assets_for_method(&assets, crate::config::PixelSelectionMethod::First);
+        let refs: Vec<&StacAsset> = assets.iter().collect();
+        let ordered = order_assets_for_method(&refs, crate::config::PixelSelectionMethod::First);
         assert_eq!(ordered[0].id, "a");
         assert_eq!(ordered[1].id, "b");
         assert_eq!(ordered[2].id, "c");
@@ -1425,15 +2193,14 @@ mod tests {
 
     #[test]
     fn test_order_assets_for_method_lowest_cloud_cover_sorts() {
-        let assets = vec![
+        let assets = [
             make_asset_with_cloud_cover("a", Some(50.0)),
             make_asset_with_cloud_cover("b", Some(10.0)),
             make_asset_with_cloud_cover("c", Some(30.0)),
         ];
-        let ordered = order_assets_for_method(
-            &assets,
-            crate::config::PixelSelectionMethod::LowestCloudCover,
-        );
+        let refs: Vec<&StacAsset> = assets.iter().collect();
+        let ordered =
+            order_assets_for_method(&refs, crate::config::PixelSelectionMethod::LowestCloudCover);
         assert_eq!(ordered[0].id, "b");
         assert_eq!(ordered[1].id, "c");
         assert_eq!(ordered[2].id, "a");
@@ -1441,15 +2208,14 @@ mod tests {
 
     #[test]
     fn test_order_assets_for_method_lowest_cloud_cover_missing_treated_as_worst() {
-        let assets = vec![
+        let assets = [
             make_asset_with_cloud_cover("a", None),
             make_asset_with_cloud_cover("b", Some(20.0)),
             make_asset_with_cloud_cover("c", Some(5.0)),
         ];
-        let ordered = order_assets_for_method(
-            &assets,
-            crate::config::PixelSelectionMethod::LowestCloudCover,
-        );
+        let refs: Vec<&StacAsset> = assets.iter().collect();
+        let ordered =
+            order_assets_for_method(&refs, crate::config::PixelSelectionMethod::LowestCloudCover);
         assert_eq!(ordered[0].id, "c");
         assert_eq!(ordered[1].id, "b");
         assert_eq!(ordered[2].id, "a");
@@ -1529,6 +2295,148 @@ mod tests {
         assert!((bbox[2] - (-90.0)).abs() < 0.01);
         assert!(bbox[3] > 0.0);
     }
+
+    // ---- mosaic fan-out cap ----
+
+    fn asset(id: &str, bbox: [f64; 4]) -> StacAsset {
+        StacAsset {
+            id: id.to_string(),
+            href: "https://cdn.example/a.tif".to_string(),
+            bbox,
+            title: id.to_string(),
+            datetime: None,
+            cloud_cover: None,
+        }
+    }
+
+    #[test]
+    fn bbox_intersection_area_counts_only_the_overlap() {
+        // Quarter-overlapping boxes: a 2x2 deg box and a 2x2 deg tile shifted
+        // so they share a 1x1 corner.
+        let a = [0.0, 0.0, 2.0, 2.0];
+        let b = [1.0, 1.0, 3.0, 3.0];
+        assert!((bbox_intersection_area(a, b) - 1.0).abs() < 1e-12);
+        // Symmetric: order of arguments must not matter.
+        assert!((bbox_intersection_area(b, a) - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn bbox_intersection_area_is_zero_for_disjoint_and_touching() {
+        let a = [0.0, 0.0, 1.0, 1.0];
+        // Fully disjoint.
+        assert_eq!(bbox_intersection_area(a, [5.0, 5.0, 6.0, 6.0]), 0.0);
+        // Sharing only an edge (east == west) is touching, not overlapping:
+        // zero area, so `> 0.0` correctly rejects it.
+        assert_eq!(bbox_intersection_area(a, [1.0, 0.0, 2.0, 1.0]), 0.0);
+    }
+
+    #[test]
+    fn rank_keeps_the_largest_overlaps_within_the_cap() {
+        let tile = [0.0, 0.0, 10.0, 10.0];
+        let assets = vec![
+            asset("sliver", [0.0, 0.0, 1.0, 1.0]), // area 1
+            asset("half", [0.0, 0.0, 5.0, 10.0]),  // area 50
+            asset("full", [0.0, 0.0, 10.0, 10.0]), // area 100
+            asset("tenth", [0.0, 0.0, 2.0, 5.0]),  // area 10
+        ];
+        let kept = rank_assets_for_tile(&assets, tile, 2);
+        assert_eq!(kept.len(), 2);
+        // Best coverage first, so the composite is as complete as the cap allows.
+        assert_eq!(assets[kept[0]].id, "full");
+        assert_eq!(assets[kept[1]].id, "half");
+    }
+
+    #[test]
+    fn rank_drops_assets_that_do_not_intersect_the_tile() {
+        // A bbox search can return an item whose DECLARED footprint only
+        // grazes the tile. Such an asset contributes nothing and must not
+        // consume a cap slot.
+        let tile = [0.0, 0.0, 1.0, 1.0];
+        let assets = vec![
+            asset("outside", [5.0, 5.0, 6.0, 6.0]),
+            asset("inside", [0.0, 0.0, 1.0, 1.0]),
+        ];
+        let kept = rank_assets_for_tile(&assets, tile, 8);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(assets[kept[0]].id, "inside");
+    }
+
+    #[test]
+    fn rank_breaks_ties_by_input_order() {
+        // Identical overlap: the collection's own ranking (input order) must
+        // decide, so the choice is deterministic across requests.
+        let tile = [0.0, 0.0, 1.0, 1.0];
+        let assets = vec![
+            asset("first", [0.0, 0.0, 1.0, 1.0]),
+            asset("second", [0.0, 0.0, 1.0, 1.0]),
+        ];
+        let kept = rank_assets_for_tile(&assets, tile, 1);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(assets[kept[0]].id, "first");
+    }
+
+    #[test]
+    fn rank_falls_back_to_input_order_when_nothing_intersects() {
+        // Defensive: a bbox-matched set that somehow does not overlap must
+        // still render something rather than come back empty.
+        let tile = [0.0, 0.0, 1.0, 1.0];
+        let assets = vec![
+            asset("a", [5.0, 5.0, 6.0, 6.0]),
+            asset("b", [7.0, 7.0, 8.0, 8.0]),
+        ];
+        let kept = rank_assets_for_tile(&assets, tile, 1);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(assets[kept[0]].id, "a");
+    }
+
+    #[test]
+    fn rank_is_a_no_op_when_the_cap_exceeds_the_fan_out() {
+        let tile = [0.0, 0.0, 10.0, 10.0];
+        let assets = vec![
+            asset("a", [0.0, 0.0, 5.0, 5.0]),
+            asset("b", [0.0, 0.0, 5.0, 5.0]),
+        ];
+        assert_eq!(rank_assets_for_tile(&assets, tile, 8).len(), 2);
+    }
+
+    #[test]
+    fn select_keeps_collection_order_not_area_order() {
+        // `rank_assets_for_tile` picks by area, but the composite must receive
+        // the survivors in the order the STAC API returned them: with
+        // `pixel_selection = "first"` that order decides which scene wins an
+        // overlap. Ranking by area only chooses WHO survives, not the paint
+        // order.
+        let tile = [0.0, 0.0, 10.0, 10.0];
+        let assets = vec![
+            asset("sliver", [0.0, 0.0, 1.0, 1.0]), // area 1,  index 0
+            asset("half", [0.0, 0.0, 5.0, 10.0]),  // area 50, index 1
+            asset("full", [0.0, 0.0, 10.0, 10.0]), // area 100, index 2
+        ];
+
+        // The ranker prefers `full`, then `half`.
+        assert_eq!(rank_assets_for_tile(&assets, tile, 2), vec![2, 1]);
+
+        // Selection drops `sliver` but yields `half` before `full`, matching
+        // input order rather than area order.
+        let kept = select_assets_for_cap(&assets, tile, 2);
+        assert_eq!(kept, vec![1, 2]);
+        assert_eq!(assets[kept[0]].id, "half");
+        assert_eq!(assets[kept[1]].id, "full");
+    }
+
+    #[test]
+    fn select_is_ascending_even_when_the_fallback_applies() {
+        // The no-intersection fallback returns the first `max` indices, which
+        // are already ascending; selection must preserve that.
+        let tile = [0.0, 0.0, 1.0, 1.0];
+        let assets = vec![
+            asset("a", [5.0, 5.0, 6.0, 6.0]),
+            asset("b", [7.0, 7.0, 8.0, 8.0]),
+            asset("c", [9.0, 9.0, 10.0, 10.0]),
+        ];
+        let kept = select_assets_for_cap(&assets, tile, 2);
+        assert_eq!(kept, vec![0, 1]);
+    }
 }
 
 /// Against a local mock STAC API whose items point at the repo's RGB test
@@ -1556,9 +2464,18 @@ mod mock_api_tests {
 
     /// `/two/search` and `/one/search` answer with items, `/down/search`
     /// with a 500, `/odd/search` with JSON that is not an ItemCollection.
+    ///
+    /// `/pages/search` serves two pages linked by a POST-style `body.token`;
+    /// `/fail2/search` serves page one and then fails, to exercise the
+    /// partial-result path.
+    ///
+    /// `/edge/search` serves one asset that sits inside the eastern tile
+    /// of a grid cell only.
     async fn mock_api() -> (String, Requests) {
-        use axum::{Json, Router, http::StatusCode, routing::post};
+        use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
         let requests: Requests = Arc::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
         let log = |r: Requests| {
             move |Json(body): Json<serde_json::Value>| {
                 r.lock().unwrap().push(body);
@@ -1567,7 +2484,77 @@ mod mock_api_tests {
         };
         let two = requests.clone();
         let one = requests.clone();
+        let edge = requests.clone();
+        let dense = requests.clone();
+        let pages = requests.clone();
+        let fail2 = requests.clone();
+        // The mock advertises its OWN /search as the next link's href: the
+        // spec says a `body` link is POSTed to its href, so an external URL
+        // here would send the test's traffic off-host.
+        // One per `move` closure (a move closure captures the whole String).
+        // Each points at the route that mock actually serves: with the spec's
+        // `body`-link rule honoured, the link's href is POSTed verbatim.
+        let self_search_pages = format!("{base}/pages/search");
+        let self_search_fail2 = format!("{base}/fail2/search");
+        let mixed = requests.clone();
+        let slow = requests.clone();
+        let self_search_mixed = format!("{base}/mixed/search");
+        let self_search_slow = format!("{base}/slow/search");
+        let next_link = |href: &str| {
+            serde_json::json!([{
+                "rel": "next", "method": "POST", "merge": false, "href": href,
+                "body": { "collections": ["sentinel"], "bbox": [0.0, 0.0, 0.0, 0.0], "limit": 2, "next": "page2" }
+            }])
+        };
+        let mixed_links = next_link(&self_search_mixed);
+        let slow_links = next_link(&self_search_slow);
         let app = Router::new()
+            // A full page (2 of 2) where one item has no usable asset, plus a
+            // `next` link that a correct default search must not follow.
+            .route(
+                "/mixed/search",
+                post(move |body: Json<serde_json::Value>| {
+                    let r = mixed.clone();
+                    let links = mixed_links.clone();
+                    async move {
+                        r.lock().unwrap().push(body.0);
+                        let mut no_asset = item("b", 2.0);
+                        no_asset["assets"] = serde_json::json!({
+                            "thumbnail": { "href": "https://example.com/t.png", "type": "image/png", "roles": ["thumbnail"] }
+                        });
+                        Json(serde_json::json!({
+                            "type": "FeatureCollection",
+                            "features": [item("a", 1.0), no_asset],
+                            "links": links
+                        }))
+                    }
+                }),
+            )
+            // Page one answers at once. Page two answers after 400 ms.
+            .route(
+                "/slow/search",
+                post(move |body: Json<serde_json::Value>| {
+                    let r = slow.clone();
+                    let links = slow_links.clone();
+                    async move {
+                        let second = body.0.get("next").is_some();
+                        r.lock().unwrap().push(body.0);
+                        if second {
+                            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                            Json(serde_json::json!({
+                                "type": "FeatureCollection",
+                                "features": [item("c", 3.0), item("d", 4.0)]
+                            }))
+                        } else {
+                            Json(serde_json::json!({
+                                "type": "FeatureCollection",
+                                "features": [item("a", 1.0), item("b", 2.0)],
+                                "links": links
+                            }))
+                        }
+                    }
+                }),
+            )
             .route(
                 "/two/search",
                 post(move |body: Json<serde_json::Value>| {
@@ -1591,10 +2578,127 @@ mod mock_api_tests {
                     }
                 }),
             )
+            // Always a full page: as many items as the request's `limit`,
+            // each covering both z14 test tiles, and no `next` link.
+            .route(
+                "/dense/search",
+                post(move |body: Json<serde_json::Value>| {
+                    let r = dense.clone();
+                    async move {
+                        let limit = body.0["limit"].as_u64().unwrap_or(1);
+                        r.lock().unwrap().push(body.0);
+                        let features: Vec<serde_json::Value> = (0..limit)
+                            .map(|i| {
+                                let mut f = item(&format!("d{i}"), 0.0);
+                                f["bbox"] = serde_json::json!([13.9, 44.0, 14.1, 44.2]);
+                                f
+                            })
+                            .collect();
+                        Json(serde_json::json!({ "type": "FeatureCollection", "features": features }))
+                    }
+                }),
+            )
+            .route(
+                "/edge/search",
+                post(move |body: Json<serde_json::Value>| {
+                    let r = edge.clone();
+                    async move {
+                        log(r)(body).await;
+                        // Sits inside z14 tile x=8828 ([13.97461 .. 13.99658])
+                        // and OUTSIDE its neighbour x=8827 ([13.95264 .. 13.9765]).
+                        // Both tiles align to the same 0.05 deg cell, so a
+                        // cache that searched only one tile's real bbox would
+                        // answer the other tile with this tile's smaller result.
+                        Json(serde_json::json!({
+                            "type": "FeatureCollection",
+                            "features": [{
+                                "type": "Feature", "stac_version": "1.0.0", "id": "edge",
+                                "geometry": null,
+                                "bbox": [13.980, 44.080, 13.990, 44.085],
+                                "properties": { "datetime": "2024-01-01T00:00:00Z" },
+                                "links": [],
+                                "assets": { "visual": {
+                                    "href": "https://example.invalid/edge.tif",
+                                    "type": "image/tiff; application=geotiff; profile=cloud-optimized",
+                                    "roles": ["visual"]
+                                } }
+                            }]
+                        }))
+                    }
+                }),
+            )
             .route("/down/search", post(|| async { StatusCode::INTERNAL_SERVER_ERROR }))
-            .route("/odd/search", post(|| async { Json(serde_json::json!({ "hello": 1 })) }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
+            .route("/odd/search", post(|| async { Json(serde_json::json!({ "hello": 1 })) }))
+            .route(
+                "/pages/search",
+                post(move |body: Json<serde_json::Value>| {
+                    let r = pages.clone();
+                    async move {
+                        r.lock().unwrap().push(body.0.clone());
+                        // Earth Search sends the whole next search in the link
+                        // body, with its cursor under `next` (not `token`).
+                        let cursor = body.0.get("next").and_then(|t| t.as_str());
+                        match cursor {
+                            // Page one advertises a `body.next` continuation.
+                            None => Json(serde_json::json!({
+                                "type": "FeatureCollection",
+                                "features": [item("a", 1.0), item("b", 2.0)],
+                                "links": [{
+                                    "rel": "next",
+                                    "method": "POST",
+                                    "merge": false,
+                                    "href": self_search_pages.clone(),
+                                    "body": {
+                                        "collections": ["sentinel"],
+                                        "bbox": [0.0, 0.0, 0.0, 0.0],
+                                        "limit": 2,
+                                        "next": "page2"
+                                    }
+                                }]
+                            })),
+                            // Page two is the last page: no `next` link.
+                            Some("page2") => Json(serde_json::json!({
+                                "type": "FeatureCollection",
+                                "features": [item("c", 3.0), item("d", 4.0)]
+                            })),
+                            Some(_) => Json(serde_json::json!({
+                                "type": "FeatureCollection",
+                                "features": []
+                            })),
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/fail2/search",
+                post(move |body: Json<serde_json::Value>| {
+                    let r = fail2.clone();
+                    async move {
+                        r.lock().unwrap().push(body.0.clone());
+                        if body.0.get("next").is_some() {
+                            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                        } else {
+                            Json(serde_json::json!({
+                                "type": "FeatureCollection",
+                                "features": [item("a", 1.0), item("b", 2.0)],
+                                "links": [{
+                                    "rel": "next",
+                                    "method": "POST",
+                                    "merge": false,
+                                    "href": self_search_fail2.clone(),
+                                    "body": {
+                                        "collections": ["sentinel"],
+                                        "bbox": [0.0, 0.0, 0.0, 0.0],
+                                        "limit": 2,
+                                        "next": "page2"
+                                    }
+                                }]
+                            }))
+                            .into_response()
+                        }
+                    }
+                }),
+            );
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (base, requests)
     }
@@ -1674,6 +2778,175 @@ mod mock_api_tests {
         assert_eq!(sent["bbox"], serde_json::json!([1.0, 2.0, 3.0, 4.0]));
     }
 
+    fn ids(assets: &[&StacAsset]) -> Vec<String> {
+        assets.iter().map(|a| a.id.clone()).collect()
+    }
+
+    fn own_cache() -> SearchCache {
+        SearchCache::new(std::time::Duration::from_secs(10), 64)
+    }
+
+    /// z14 x=8827 and x=8828 share the 0.05 deg cell [13.95, 44.05, 14.0, 44.1].
+    /// West is [13.95264, 44.0718, 13.97461, 44.08759], east is
+    /// [13.97461, 44.0718, 13.99658, 44.08759]. The `/edge` asset is
+    /// [13.980, 44.080, 13.990, 44.085]: inside east, outside west.
+    const WEST: (u8, u32, u32) = (14, 8827, 5952);
+    const EAST: (u8, u32, u32) = (14, 8828, 5952);
+
+    fn tile(t: (u8, u32, u32)) -> [f64; 4] {
+        tile_to_wgs84_bbox(t.0, t.1, t.2)
+    }
+
+    /// Two tiles in one grid cell send one upstream search for the cell, and
+    /// each tile keeps only the assets that touch it.
+    ///
+    /// Regression: the first version keyed the cache on the cell but searched
+    /// one tile's bbox, so a neighbour got that tile's assets. The second
+    /// version searched the cell and gave every tile all of its assets.
+    #[tokio::test]
+    async fn tiles_in_one_grid_cell_share_one_search_and_keep_their_own_assets() {
+        let (base, requests) = mock_api().await;
+        let cache = own_cache();
+        let scope = SearchScope::new(&format!("{base}/edge"), "c", "visual", 7, 7);
+
+        let west = search_for_tile(&cache, &scope, tile(WEST)).await.unwrap();
+        let east = search_for_tile(&cache, &scope, tile(EAST)).await.unwrap();
+
+        assert_eq!(ids(&west.assets_for(tile(WEST))), Vec::<String>::new());
+        assert_eq!(ids(&east.assets_for(tile(EAST))), ["edge"]);
+        let sent = requests.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1, "one search for the shared cell");
+        assert_eq!(
+            sent[0]["bbox"],
+            serde_json::json!([13.95, 44.05, 14.0, 44.1])
+        );
+    }
+
+    /// A cell search that the item limit cut off can miss a tile's items, so
+    /// the tile searches its own bbox. Later tiles of that source skip the
+    /// cell search.
+    #[tokio::test]
+    async fn a_cut_off_cell_search_falls_back_to_the_exact_tile_search() {
+        let (base, requests) = mock_api().await;
+        let cache = own_cache();
+        // `/dense` always answers with a full page: 3 items for limit 3.
+        let scope = SearchScope::new(&format!("{base}/dense"), "c", "visual", 3, 3);
+
+        let west = search_for_tile(&cache, &scope, tile(WEST)).await.unwrap();
+        assert_eq!(ids(&west.assets_for(tile(WEST))), ["d0", "d1", "d2"]);
+        let east = search_for_tile(&cache, &scope, tile(EAST)).await.unwrap();
+        assert_eq!(ids(&east.assets_for(tile(EAST))), ["d0", "d1", "d2"]);
+
+        let sent = requests.lock().unwrap().clone();
+        let boxes: Vec<&serde_json::Value> = sent.iter().map(|s| &s["bbox"]).collect();
+        assert_eq!(
+            boxes,
+            [
+                &serde_json::json!([13.95, 44.05, 14.0, 44.1]),
+                &serde_json::json!(tile(WEST)),
+                &serde_json::json!(tile(EAST)),
+            ],
+            "cell, then west exact; east goes straight to its exact search"
+        );
+    }
+
+    /// A tile at least one cell wide has no neighbour to share with. It
+    /// searches its own bbox, and a repeat request reuses the result.
+    #[tokio::test]
+    async fn a_tile_wider_than_one_cell_searches_its_own_bbox_once() {
+        let (base, requests) = mock_api().await;
+        let cache = own_cache();
+        let scope = SearchScope::new(&format!("{base}/edge"), "c", "visual", 7, 7);
+        // z10 x=551 y=372 is [13.71094, 43.83453, 14.0625, 44.08759]: 0.35 deg wide.
+        let wide = tile_to_wgs84_bbox(10, 551, 372);
+
+        for _ in 0..2 {
+            let found = search_for_tile(&cache, &scope, wide).await.unwrap();
+            assert_eq!(ids(&found.assets_for(wide)), ["edge"]);
+        }
+
+        let sent = requests.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["bbox"], serde_json::json!(wide));
+    }
+
+    /// Two sources that differ only in `max_total_items` never share a result.
+    #[tokio::test]
+    async fn sources_with_different_search_parameters_do_not_share_results() {
+        let (base, requests) = mock_api().await;
+        let cache = own_cache();
+        let api = format!("{base}/edge");
+
+        for max_total_items in [7, 64] {
+            let scope = SearchScope::new(&api, "c", "visual", 7, max_total_items);
+            search_for_tile(&cache, &scope, tile(EAST)).await.unwrap();
+        }
+
+        assert_eq!(requests.lock().unwrap().len(), 2);
+    }
+
+    /// `complete` is true only when the catalogue shows it has no more items:
+    /// a last page shorter than the page size, with no `next` link.
+    #[tokio::test]
+    async fn search_reports_whether_the_catalogue_has_more_items() {
+        let (base, _) = mock_api().await;
+        let budget = std::time::Duration::from_secs(10);
+        // (route, page size, item cap, assets, complete)
+        let cases = [
+            ("two", 7, 7, 2, true),     // 2 of 7: short page, no next link
+            ("two", 2, 2, 2, false),    // 2 of 2: full page, more may exist
+            ("pages", 2, 64, 4, false), // last page is full
+            ("pages", 2, 3, 3, false),  // the cap dropped an item
+            ("fail2", 2, 64, 2, false), // page two failed
+        ];
+        for (route, max_items, max_total_items, assets, complete) in cases {
+            let scope = SearchScope::new(
+                &format!("{base}/{route}"),
+                "sentinel",
+                "visual",
+                max_items,
+                max_total_items,
+            );
+            let outcome = search_pages(&scope, [0.0; 4], budget).await.unwrap();
+            assert_eq!(
+                (outcome.assets.len(), outcome.complete),
+                (assets, complete),
+                "{route} limit={max_items} cap={max_total_items}"
+            );
+        }
+    }
+
+    #[test]
+    fn bboxes_touch_matches_a_catalogue_bbox_search() {
+        let tile = [10.0, 20.0, 11.0, 21.0];
+        assert!(bboxes_touch([10.5, 20.5, 12.0, 22.0], tile), "overlap");
+        assert!(bboxes_touch([11.0, 20.0, 12.0, 21.0], tile), "shared edge");
+        assert!(
+            bboxes_touch([0.0, 0.0, 30.0, 30.0], tile),
+            "contains the tile"
+        );
+        assert!(
+            !bboxes_touch([11.5, 20.0, 12.0, 21.0], tile),
+            "east of the tile"
+        );
+        assert!(
+            !bboxes_touch([10.0, 21.5, 11.0, 22.0], tile),
+            "north of the tile"
+        );
+
+        // An asset from 170 E across the antimeridian to 170 W.
+        let crossing = [170.0, -10.0, -170.0, 10.0];
+        assert!(bboxes_touch(crossing, [175.0, 0.0, 176.0, 1.0]));
+        assert!(bboxes_touch(crossing, [-175.0, 0.0, -174.0, 1.0]));
+        assert!(!bboxes_touch(crossing, [0.0, 0.0, 1.0, 1.0]));
+        assert!(!bboxes_touch(crossing, [175.0, 20.0, 176.0, 21.0]));
+
+        assert!(
+            bboxes_touch([f64::NAN, 0.0, 1.0, 1.0], tile),
+            "cannot test: keep"
+        );
+    }
+
     #[tokio::test]
     async fn discover_assets_reports_http_and_shape_errors() {
         let (base, _) = mock_api().await;
@@ -1722,7 +2995,7 @@ mod mock_api_tests {
             .await
             .unwrap();
         if let Some(dynamic) = source.dynamic.as_mut() {
-            dynamic.api_url = format!("{base}/down");
+            dynamic.scope = SearchScope::new(&format!("{base}/down"), "sentinel", "visual", 1, 1);
         }
         assert!(source.get_tile(10, 163, 395).await.unwrap().is_none());
     }
@@ -1743,18 +3016,17 @@ mod mock_api_tests {
     #[test]
     fn pad_bbox_expands_by_the_pad_on_every_side() {
         let b = [11.9531, 47.9899, 12.3047, 48.2247];
-        let p = pad_search_bbox(b);
-        assert!((p[0] - (b[0] - SEARCH_BBOX_PAD_DEG)).abs() < 1e-12);
-        assert!((p[1] - (b[1] - SEARCH_BBOX_PAD_DEG)).abs() < 1e-12);
-        assert!((p[2] - (b[2] + SEARCH_BBOX_PAD_DEG)).abs() < 1e-12);
-        assert!((p[3] - (b[3] + SEARCH_BBOX_PAD_DEG)).abs() < 1e-12);
+        let p = pad_search_bbox(b, 0.02);
+        for (got, want) in p.iter().zip([11.9331, 47.9699, 12.3247, 48.2447]) {
+            assert!((got - want).abs() < 1e-9, "{p:?}");
+        }
     }
 
     #[test]
     fn pad_bbox_clamps_to_valid_wgs84() {
         // A tile at the antimeridian or pole must not produce an out-of-range
         // bbox that the STAC API would reject.
-        let p = pad_search_bbox([-180.0, -90.0, 180.0, 90.0]);
+        let p = pad_search_bbox([-180.0, -90.0, 180.0, 90.0], 0.02);
         assert_eq!(p, [-180.0, -90.0, 180.0, 90.0]);
     }
 
@@ -1763,10 +3035,37 @@ mod mock_api_tests {
         // Padding may only widen the search: if it ever inverted west/east or
         // south/north the API would return nothing and the tile would go blank.
         let b = [0.0, 0.0, 0.001, 0.001];
-        let p = pad_search_bbox(b);
+        let p = pad_search_bbox(b, 0.02);
         assert!(p[0] <= b[0] && p[1] <= b[1]);
         assert!(p[2] >= b[2] && p[3] >= b[3]);
         assert!(p[0] < p[2] && p[1] < p[3]);
+    }
+
+    #[test]
+    fn pad_bbox_of_zero_or_less_changes_nothing() {
+        let b = [11.9531, 47.9899, 12.3047, 48.2247];
+        for pad in [0.0, -0.02, f64::NAN, f64::INFINITY] {
+            assert_eq!(pad_search_bbox(b, pad), b, "pad {pad}");
+        }
+    }
+
+    /// Without `search_bbox_pad`, the search uses the tile's own bbox, as it
+    /// did before the pad existed.
+    #[tokio::test]
+    async fn dynamic_tile_searches_its_own_bbox_by_default() {
+        let (base, requests) = mock_api().await;
+        let source = StacSource::new(&config(&format!("{base}/one"), true))
+            .await
+            .unwrap();
+        requests.lock().unwrap().clear();
+
+        let _ = source.get_tile(10, 544, 352).await;
+
+        let sent = requests.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(
+            sent["bbox"],
+            serde_json::json!(tile_to_wgs84_bbox(10, 544, 352))
+        );
     }
 
     #[tokio::test]
@@ -1776,9 +3075,9 @@ mod mock_api_tests {
         // full-width transparent band. Assert the request carries the padded
         // bbox, not the raw tile bbox.
         let (base, requests) = mock_api().await;
-        let source = StacSource::new(&config(&format!("{base}/one"), true))
-            .await
-            .unwrap();
+        let mut padded = config(&format!("{base}/one"), true);
+        padded.search_bbox_pad = 0.02;
+        let source = StacSource::new(&padded).await.unwrap();
         requests.lock().unwrap().clear();
 
         let _ = source.get_tile(10, 544, 352).await;
@@ -1804,6 +3103,430 @@ mod mock_api_tests {
         assert!(
             bbox[2] > true_bbox[2] && bbox[3] > true_bbox[3],
             "search bbox must extend east and north of the tile: {bbox:?} vs {true_bbox:?}"
+        );
+    }
+
+    // ---- `next` link parsing (dynamic STAC mosaic pagination) ----
+
+    /// Snapshots the `next` shape served by Earth Search
+    /// (`https://earth-search.aws.element84.com/v1`): the link body carries the
+    /// whole next search, with its cursor under `next` — not `token`.
+    fn earth_search_next_link(cursor: &str) -> serde_json::Value {
+        serde_json::json!({
+            "type": "FeatureCollection",
+            "features": [],
+            "links": [
+                {
+                    "rel": "next",
+                    "method": "POST",
+                    "merge": false,
+                    "href": "https://earth-search.aws.element84.com/v1/search",
+                    "body": {
+                        "collections": ["sentinel-2-l2a"],
+                        "bbox": [-122.5, 37.7, -122.3, 37.9],
+                        "limit": 25,
+                        "next": cursor
+                    }
+                },
+                { "rel": "root", "href": "https://earth-search.aws.element84.com/v1/" }
+            ]
+        })
+    }
+
+    #[test]
+    fn next_page_request_reads_earth_search_body_cursor() {
+        // The regression this PR exists for: the cursor key is `next`, so a
+        // reader that only looks for `body.token` stops after page one.
+        let body = earth_search_next_link("abc123");
+        match next_page_request(&body).expect("a body-carrying next link") {
+            NextPage::Body { body, merge, .. } => {
+                assert_eq!(body.get("next").and_then(|v| v.as_str()), Some("abc123"));
+                assert!(body.get("collections").is_some(), "whole request is resent");
+                assert!(!merge, "`merge: false` replaces the body");
+            }
+            other => panic!("expected a body next link, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn next_page_request_reads_merge_flag() {
+        let body = serde_json::json!({
+            "type": "FeatureCollection",
+            "features": [],
+            "links": [{
+                "rel": "next",
+                "method": "POST",
+                "merge": true,
+                "href": "https://stac.example.org/search",
+                "body": { "next": "cursor-2" }
+            }]
+        });
+        match next_page_request(&body).expect("a next link") {
+            NextPage::Body { merge, .. } => assert!(merge, "`merge: true` joins onto the original"),
+            other => panic!("expected a body next link, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn next_page_request_follows_bare_href_with_method() {
+        let body = serde_json::json!({
+            "type": "FeatureCollection",
+            "features": [],
+            "links": [{ "rel": "next", "method": "GET", "href": "https://stac.example.org/search?next=zzz" }]
+        });
+        match next_page_request(&body).expect("an href next link") {
+            NextPage::Href { href, method } => {
+                assert_eq!(href, "https://stac.example.org/search?next=zzz");
+                assert_eq!(method, reqwest::Method::GET);
+            }
+            other => panic!("expected an href next link, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn next_page_request_defaults_method_to_get() {
+        let body = serde_json::json!({
+            "type": "FeatureCollection",
+            "features": [],
+            "links": [{ "rel": "next", "href": "https://stac.example.org/search?next=zzz" }]
+        });
+        match next_page_request(&body).expect("an href next link") {
+            NextPage::Href { method, .. } => assert_eq!(method, reqwest::Method::GET),
+            other => panic!("expected an href next link, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn next_page_request_is_none_without_a_next_link() {
+        let body = serde_json::json!({
+            "type": "FeatureCollection",
+            "features": [],
+            "links": [{ "rel": "self", "href": "https://stac.example.org/search" }]
+        });
+        assert!(next_page_request(&body).is_none());
+    }
+
+    #[test]
+    fn next_page_request_is_none_when_links_are_absent() {
+        let body = serde_json::json!({ "type": "FeatureCollection", "features": [] });
+        assert!(next_page_request(&body).is_none());
+    }
+
+    #[test]
+    fn next_page_request_is_none_for_bodyless_hrefless_link() {
+        // Neither a body nor an href: nothing to follow, and returning
+        // something here would loop forever.
+        let body = serde_json::json!({
+            "type": "FeatureCollection",
+            "features": [],
+            "links": [{ "rel": "next" }]
+        });
+        assert!(next_page_request(&body).is_none());
+    }
+
+    #[test]
+    fn merge_bodies_keeps_base_keys_and_overrides_named_ones() {
+        let base = serde_json::json!({
+            "collections": ["c"], "bbox": [0, 0, 1, 1], "limit": 25
+        });
+        let overrides = serde_json::json!({ "next": "cursor-2" });
+        let merged = merge_bodies(&base, &overrides);
+        assert_eq!(merged["collections"], serde_json::json!(["c"]));
+        assert_eq!(merged["limit"], serde_json::json!(25));
+        assert_eq!(merged["next"], serde_json::json!("cursor-2"));
+
+        // A key present in both: the override wins.
+        let overrides = serde_json::json!({ "limit": 50 });
+        assert_eq!(
+            merge_bodies(&base, &overrides)["limit"],
+            serde_json::json!(50)
+        );
+    }
+
+    #[test]
+    fn test_source_config_max_total_items_defaults_and_overrides() {
+        use crate::config::{SourceConfig, SourceType};
+
+        // Omitted -> `None`, which resolves to `max_items` and therefore
+        // means exactly one request. Pagination is opt-in.
+        let toml = r#"
+id = "s"
+type = "stac"
+path = "https://stac.example.org"
+collection = "C"
+"#;
+        let cfg: SourceConfig = toml::from_str(toml).expect("parses");
+        assert_eq!(cfg.source_type, SourceType::Stac);
+        assert_eq!(cfg.max_total_items, None);
+
+        // Explicit override is honoured.
+        let toml = r#"
+id = "s"
+type = "stac"
+path = "https://stac.example.org"
+collection = "C"
+max_items = 20
+max_total_items = 200
+"#;
+        let cfg: SourceConfig = toml::from_str(toml).expect("parses");
+        assert_eq!(cfg.max_items, 20);
+        assert_eq!(cfg.max_total_items, Some(200));
+    }
+
+    /// A config that sets only `max_items` must make exactly ONE request.
+    ///
+    /// Regression: `max_total_items` defaulted to 64, so `max_items = 5` still
+    /// paged 13 times over a time-series collection and opened 64 assets
+    /// instead of 5 — ~9x slower per tile for identical output.
+    #[tokio::test]
+    async fn max_items_alone_sends_exactly_one_request() {
+        let (base, requests) = mock_api().await;
+        let api = format!("{base}/pages");
+        // `max_items = 2` and `/pages` returns exactly 2 features per page, so
+        // page one is FULL: the short-page stop cannot fire and only the total
+        // cap can end the loop. That is what makes this test discriminate — an
+        // earlier version used `max_items = 7`, which stopped on the short page
+        // and passed even with the old `64` default restored.
+        let toml = format!(
+            "id = \"s2\"\ntype = \"stac\"\npath = \"{api}\"\ncollection = \"sentinel\"\n\
+             asset_role = \"visual\"\nmax_items = 2\ndynamic = true\n"
+        );
+        let cfg: SourceConfig = toml::from_str(&toml).unwrap();
+        assert_eq!(cfg.max_total_items, None, "the cap must be left unset");
+        let source = StacSource::new(&cfg).await.unwrap();
+        // `new` performs its own discovery search; measure only the tile.
+        let before = requests.lock().unwrap().len();
+
+        let _ = source.get_tile(10, 163, 395).await;
+        let after = requests.lock().unwrap().len();
+        assert_eq!(
+            after - before,
+            1,
+            "max_items alone must mean one request, got {} for a single tile",
+            after - before
+        );
+    }
+
+    /// Raising `max_total_items` above `max_items` is the opt-in for paging.
+    #[tokio::test]
+    async fn explicit_max_total_items_opts_into_pagination() {
+        let (base, requests) = mock_api().await;
+        let api = format!("{base}/pages");
+        let toml = format!(
+            "id = \"s2\"\ntype = \"stac\"\npath = \"{api}\"\ncollection = \"sentinel\"\n\
+             asset_role = \"visual\"\nmax_items = 2\nmax_total_items = 64\n\
+             dynamic = true\n"
+        );
+        let cfg: SourceConfig = toml::from_str(&toml).unwrap();
+        assert_eq!(cfg.max_total_items, Some(64));
+        let source = StacSource::new(&cfg).await.unwrap();
+        let _ = source.get_tile(10, 163, 395).await;
+        assert!(
+            requests.lock().unwrap().len() > 1,
+            "an explicit cap above max_items must paginate"
+        );
+    }
+
+    // ---- Pagination loop -------------------------------------------------
+
+    #[tokio::test]
+    async fn pagination_follows_next_link_until_exhausted() {
+        let (base, requests) = mock_api().await;
+        let api = format!("{base}/pages");
+
+        let assets = discover_assets_by_bbox(&api, "sentinel", "visual", 2, 64, [0.0; 4])
+            .await
+            .unwrap();
+
+        // Page one (a, b) plus page two (c, d): a single-page search would
+        // have returned only the first two.
+        assert_eq!(assets.len(), 4);
+        let ids: Vec<&str> = assets.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, vec!["a", "b", "c", "d"]);
+
+        // Two requests, and the second carries the continuation cursor.
+        let sent = requests.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2, "one request per page");
+        assert!(
+            sent[0].get("next").is_none(),
+            "the first request must not send a cursor"
+        );
+        assert_eq!(sent[1]["next"], serde_json::json!("page2"));
+        assert_eq!(
+            sent[0]["limit"],
+            serde_json::json!(2),
+            "limit is the page size"
+        );
+    }
+
+    /// A full page where one item has no usable asset gives fewer assets
+    /// than `max_items`. The cap counts items, so the default search still
+    /// sends one request and does not follow the `next` link.
+    #[tokio::test]
+    async fn full_page_with_an_item_without_the_asset_sends_one_request() {
+        let (base, requests) = mock_api().await;
+        let api = format!("{base}/mixed");
+
+        let assets = discover_assets_by_bbox(&api, "sentinel", "visual", 2, 2, [0.0; 4])
+            .await
+            .unwrap();
+
+        let ids: Vec<&str> = assets.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["a"]);
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    /// With no time left after page one, the search does not request page
+    /// two and returns page one.
+    #[tokio::test]
+    async fn pagination_stops_when_the_time_budget_is_spent() {
+        let (base, requests) = mock_api().await;
+        let api = format!("{base}/slow");
+
+        let scope = SearchScope::new(&api, "sentinel", "visual", 2, 64);
+        let assets = search_pages(&scope, [0.0; 4], std::time::Duration::ZERO)
+            .await
+            .unwrap()
+            .assets;
+
+        let ids: Vec<&str> = assets.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["a", "b"]);
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    /// A page that answers after the budget ends is abandoned: the request
+    /// is sent, times out, and the search returns page one.
+    #[tokio::test]
+    async fn a_page_slower_than_the_time_budget_is_abandoned() {
+        let (base, requests) = mock_api().await;
+        let api = format!("{base}/slow");
+
+        let started = std::time::Instant::now();
+        let scope = SearchScope::new(&api, "sentinel", "visual", 2, 64);
+        let assets = search_pages(&scope, [0.0; 4], std::time::Duration::from_millis(150))
+            .await
+            .unwrap()
+            .assets;
+
+        let ids: Vec<&str> = assets.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["a", "b"]);
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(390),
+            "the search must not wait for the 400 ms page"
+        );
+    }
+
+    #[tokio::test]
+    async fn pagination_stops_at_max_total_items() {
+        let (base, requests) = mock_api().await;
+        let api = format!("{base}/pages");
+
+        // Page size 2, but the cap is 3: page two must be truncated.
+        let assets = discover_assets_by_bbox(&api, "sentinel", "visual", 2, 3, [0.0; 4])
+            .await
+            .unwrap();
+
+        assert_eq!(assets.len(), 3, "the total cap is honoured exactly");
+        assert_eq!(requests.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn pagination_keeps_partial_result_when_a_later_page_fails() {
+        let (base, requests) = mock_api().await;
+        let api = format!("{base}/fail2");
+
+        // Page two answers 500. A mid-pagination failure must keep page one
+        // rather than blanking the tile.
+        let assets = discover_assets_by_bbox(&api, "sentinel", "visual", 2, 64, [0.0; 4])
+            .await
+            .unwrap();
+
+        assert_eq!(assets.len(), 2, "page one survives a later failure");
+        assert_eq!(requests.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn pagination_first_page_failure_is_fatal() {
+        let (base, _) = mock_api().await;
+        let api = format!("{base}/down");
+
+        let err = discover_assets_by_bbox(&api, "sentinel", "visual", 2, 64, [0.0; 4])
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("status 500"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn pagination_sends_no_token_and_one_request_when_page_is_short() {
+        let (base, requests) = mock_api().await;
+        let api = format!("{base}/two");
+
+        // `/two` yields 2 items with page_size 7 and no `next` link, so the
+        // loop must stop after exactly one request.
+        let assets = discover_assets_by_bbox(&api, "sentinel", "visual", 7, 64, [0.0; 4])
+            .await
+            .unwrap();
+
+        assert_eq!(assets.len(), 2);
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    // ---- zoom window enforcement on the dynamic path ----
+
+    fn config_with_zoom(api: &str, minzoom: u8, maxzoom: u8) -> SourceConfig {
+        let mut cfg = config(api, true);
+        cfg.minzoom = Some(minzoom);
+        cfg.maxzoom = Some(maxzoom);
+        cfg
+    }
+
+    #[tokio::test]
+    async fn dynamic_tile_below_minzoom_returns_none_without_search() {
+        let (base, requests) = mock_api().await;
+        let source = StacSource::new(&config_with_zoom(&format!("{base}/one"), 3, 18))
+            .await
+            .unwrap();
+        // Construction runs the startup probe; only per-tile requests matter.
+        requests.lock().unwrap().clear();
+
+        assert!(source.get_tile(2, 1, 1).await.unwrap().is_none());
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "the zoom guard fires before discovery -- no /search may be sent"
+        );
+    }
+
+    #[tokio::test]
+    async fn dynamic_tile_above_maxzoom_returns_none_without_search() {
+        let (base, requests) = mock_api().await;
+        let source = StacSource::new(&config_with_zoom(&format!("{base}/one"), 0, 14))
+            .await
+            .unwrap();
+        requests.lock().unwrap().clear();
+
+        assert!(source.get_tile(15, 1, 1).await.unwrap().is_none());
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "no /search for a tile beyond maxzoom"
+        );
+    }
+
+    #[tokio::test]
+    async fn dynamic_tile_inside_the_zoom_window_still_searches() {
+        // The guard must not overshoot into never serving. A tile inside the
+        // declared window still reaches upstream.
+        let (base, requests) = mock_api().await;
+        let source = StacSource::new(&config_with_zoom(&format!("{base}/one"), 0, 18))
+            .await
+            .unwrap();
+        requests.lock().unwrap().clear();
+
+        let _ = source.get_tile(10, 163, 395).await;
+        assert!(
+            !requests.lock().unwrap().is_empty(),
+            "an in-window tile must still issue a /search"
         );
     }
 }

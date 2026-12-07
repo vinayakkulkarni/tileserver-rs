@@ -46,6 +46,7 @@
     "@nuxt/eslint": "catalog:default",
     "@nuxt/eslint-config": "catalog:default",
     "@tailwindcss/vite": "catalog:default",
+    "@types/google.maps": "catalog:default",
     "@types/node": "catalog:default",
     "eslint": "catalog:default",
     "eslint-plugin-better-tailwindcss": "catalog:default",
