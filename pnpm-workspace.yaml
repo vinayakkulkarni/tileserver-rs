@@ -88,7 +88,7 @@ catalogs:
     husky: ^9.1.7
     is-ci: ^4.1.0
     lint-staged: ^17.6.3
-    '@lucide/vue': ^1.85.0
+    '@lucide/vue': ^1.87.0
     maplibre-gl: ^6.20.0
     motion-v: ^2.13.0
     nuxt: ^4.7.1

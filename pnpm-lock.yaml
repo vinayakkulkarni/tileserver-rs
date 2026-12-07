@@ -264,8 +264,8 @@ catalogs:
       specifier: ^1.2.105
       version: 1.2.105
     '@lucide/vue':
-      specifier: ^1.85.0
-      version: 1.85.0
+      specifier: ^1.87.0
+      version: 1.87.0
     '@nuxt/eslint':
       specifier: ^1.17.0
       version: 1.17.0
@@ -441,7 +441,7 @@ importers:
         version: 4.0.2(vue@3.6.0-rc.17(typescript@6.0.3))
       '@lucide/vue':
         specifier: catalog:default
-        version: 1.85.0(vue@3.6.0-rc.17(typescript@6.0.3))
+        version: 1.87.0(vue@3.6.0-rc.17(typescript@6.0.3))
       '@maplibre/mlt':
         specifier: catalog:client
         version: 1.4.0
@@ -598,7 +598,7 @@ importers:
     dependencies:
       '@lucide/vue':
         specifier: catalog:default
-        version: 1.85.0(vue@3.6.0-rc.17(typescript@6.0.3))
+        version: 1.87.0(vue@3.6.0-rc.17(typescript@6.0.3))
       '@nuxt/content':
         specifier: catalog:docs
         version: 3.17.0(@nuxt/schema@4.7.1)(@oxc-project/types@0.160.0)(@valibot/to-json-schema@1.8.0(valibot@1.5.0(typescript@6.0.3)))(better-sqlite3@13.2.0)(confbox@0.3.2)(dotenv@17.4.2)(esbuild@0.28.2)(giget@3.3.1)(magic-string@1.4.5)(magicast@0.5.5)(mlly@1.8.2)(oxc-parser@0.154.0)(rolldown@1.3.4)(rollup@4.69.2)(supports-color@10.2.2)(valibot@1.5.0(typescript@6.0.3))(vite@8.4.0(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.4)(yaml@2.9.1))
@@ -713,7 +713,7 @@ importers:
     dependencies:
       '@lucide/vue':
         specifier: catalog:default
-        version: 1.85.0(vue@3.6.0-rc.17(typescript@6.0.3))
+        version: 1.87.0(vue@3.6.0-rc.17(typescript@6.0.3))
       '@nuxt/fonts':
         specifier: catalog:default
         version: 1.2.2(@babel/parser@7.29.15)(@devframes/agentic@1.4.0)(@nuxt/schema@4.7.1)(cac@7.1.1)(confbox@0.3.2)(db0@0.4.2)(dotenv@17.4.2)(esbuild@0.28.2)(giget@3.3.1)(jiti@2.7.0)(lightningcss@1.33.0)(magic-string@1.4.5)(mlly@1.8.2)(oxc-parser@0.154.0)(postcss@8.5.34)(rolldown@1.3.4)(rollup@4.69.2)(srvx@1.0.8)(vite@8.4.0(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.4)(yaml@2.9.1))
@@ -1782,8 +1782,8 @@ packages:
   '@keyv/serialize@1.1.1':
     resolution: {integrity: sha512-dXn3FZhPv0US+7dtJsIi2R+c7qWYiReoEh5zUntWCf4oSpMNib8FDhSoed6m3QyZdx5hK7iLFkYk3rNxwt8vTA==}
 
-  '@lucide/vue@1.85.0':
-    resolution: {integrity: sha512-y8KW08BgJqxE0TZOWihjWB8Ku5M/m/Odto2q7rdhXsxb7OhJrMWkNKYcz3zb4xZE0S+U2cOHFwZ/NYER/W5Crg==}
+  '@lucide/vue@1.87.0':
+    resolution: {integrity: sha512-eQZMGUzcm7fZE3Mto3t9q/pMA5/kYK1xF87SGXm6Po/RlY6FowyhrWN3kav/0V/jERe7dhARrXxHkQhCwRJkAQ==}
     peerDependencies:
       vue: 3.6.0-rc.17
 
@@ -8454,7 +8454,7 @@ snapshots:
 
   '@keyv/serialize@1.1.1': {}
 
-  '@lucide/vue@1.85.0(vue@3.6.0-rc.17(typescript@6.0.3))':
+  '@lucide/vue@1.87.0(vue@3.6.0-rc.17(typescript@6.0.3))':
     dependencies:
       vue: 3.6.0-rc.17(typescript@6.0.3)
 
