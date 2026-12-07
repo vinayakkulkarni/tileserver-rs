@@ -23,6 +23,7 @@ fn make_asset(id: u32, west: f64, south: f64) -> StacAsset {
         title: format!("Asset {id}"),
         datetime: Some("2026-04-01T00:00:00Z".into()),
         cloud_cover: Some(5.0),
+        grid_code: Some(format!("MGRS-{id:02}")),
     }
 }
 
