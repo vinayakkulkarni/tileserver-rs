@@ -10,6 +10,7 @@ use std::sync::Arc;
 use crate::config::SourceConfig;
 use crate::error::{Result, TileServerError};
 use crate::sources::cog::CogSource;
+use crate::sources::search_cache::{self, SearchCache, SearchKey, SearchOutcome, SearchScope};
 use crate::sources::{TileData, TileFormat, TileMetadata, TileSource};
 
 /// MIME type for Cloud-Optimized GeoTIFF files.
@@ -61,19 +62,13 @@ pub struct StacSource {
 /// Configuration needed to re-query STAC for each incoming tile (Phase 2+).
 #[derive(Clone)]
 struct DynamicConfig {
-    /// STAC API root URL (same as static path).
-    api_url: String,
-    /// Collection id to search within.
-    collection: String,
-    /// Asset role used to pick the COG asset out of returned items.
-    asset_role: String,
-    /// Page size for each STAC `/search` request (the `limit` sent on the wire).
-    /// The total number of items fetched per tile is bounded by
-    /// `max_total_items`, which may span several pages.
-    max_items: usize,
-    /// Upper bound on the TOTAL number of items fetched per tile across all
-    /// pages. Bounds the number of remote COG opens a single tile can trigger.
-    max_total_items: usize,
+    /// The catalogue query without the bbox: API root, collection, asset
+    /// role, page size (`max_items`) and the cap on items across all pages
+    /// (`max_total_items`).
+    ///
+    /// Built once here and cloned into a cache key per tile. Its strings are
+    /// `Arc<str>`, so that clone copies no text.
+    scope: SearchScope,
     /// Hard cap on assets opened and rendered per tile (0 = unlimited).
     mosaic_max_assets: usize,
     /// Base SourceConfig cloned into each ad-hoc [`CogSource`].
@@ -116,14 +111,16 @@ impl StacSource {
 
         let dynamic = if config.dynamic {
             Some(DynamicConfig {
-                api_url: api_url.to_string(),
-                collection: collection.to_string(),
-                asset_role: asset_role.to_string(),
-                max_items,
-                // Unset means "one request": the cap is the page size. Only a
-                // user who raises `max_total_items` above `max_items` opts
-                // into pagination.
-                max_total_items: config.max_total_items.unwrap_or(max_items),
+                scope: SearchScope::new(
+                    api_url,
+                    collection,
+                    asset_role,
+                    max_items,
+                    // Unset means "one request": the cap is the page size.
+                    // Only a user who raises `max_total_items` above
+                    // `max_items` opts into pagination.
+                    config.max_total_items.unwrap_or(max_items),
+                ),
                 mosaic_max_assets: config.mosaic_max_assets,
                 template: config.clone(),
             })
@@ -216,22 +213,16 @@ impl StacSource {
         }
 
         let bbox = tile_to_wgs84_bbox(z, x, y);
-        let assets = match discover_assets_by_bbox(
-            &cfg.api_url,
-            &cfg.collection,
-            &cfg.asset_role,
-            cfg.max_items,
-            cfg.max_total_items,
-            bbox,
-        )
-        .await
-        {
-            Ok(a) => a,
+        let found = match search_for_tile(search_cache::global(), &cfg.scope, bbox).await {
+            Ok(found) => found,
             Err(e) => {
                 tracing::warn!(error = %e, z, x, y, "STAC bbox search failed; returning empty tile");
                 return Ok(None);
             }
         };
+        // The search result is shared with other tiles, so this borrows from
+        // it. No asset is cloned on this path.
+        let assets = found.assets_for(bbox);
 
         if assets.is_empty() {
             return Ok(None);
@@ -254,20 +245,19 @@ impl StacSource {
                 "mosaic fan-out capped"
             );
             if kept.len() == 1 {
-                return render_single_asset(&assets[kept[0]], &cfg.template, z, x, y).await;
+                return render_single_asset(assets[kept[0]], &cfg.template, z, x, y).await;
             }
             // Ranking yields indices, so neither this path nor `composite_mosaic`
             // has to clone the kept assets.
-            let capped: Vec<&StacAsset> = kept.iter().map(|&i| &assets[i]).collect();
+            let capped: Vec<&StacAsset> = kept.iter().map(|&i| assets[i]).collect();
             return composite_mosaic(&capped, &cfg.template, z, x, y).await;
         }
 
         if assets.len() == 1 {
-            return render_single_asset(&assets[0], &cfg.template, z, x, y).await;
+            return render_single_asset(assets[0], &cfg.template, z, x, y).await;
         }
 
-        let all: Vec<&StacAsset> = assets.iter().collect();
-        composite_mosaic(&all, &cfg.template, z, x, y).await
+        composite_mosaic(&assets, &cfg.template, z, x, y).await
     }
 }
 
@@ -627,11 +617,15 @@ pub fn compute_merged_bounds(assets: &[StacAsset]) -> Option<[f64; 4]> {
 /// set), fall back to the first `max` assets in input order so a tile is never
 /// rendered empty purely because of this filter.
 #[must_use]
-fn rank_assets_for_tile(assets: &[StacAsset], tile_bbox: [f64; 4], max: usize) -> Vec<usize> {
+fn rank_assets_for_tile<A: std::borrow::Borrow<StacAsset>>(
+    assets: &[A],
+    tile_bbox: [f64; 4],
+    max: usize,
+) -> Vec<usize> {
     let mut scored: Vec<(f64, usize)> = assets
         .iter()
         .enumerate()
-        .map(|(i, a)| (bbox_intersection_area(a.bbox, tile_bbox), i))
+        .map(|(i, a)| (bbox_intersection_area(a.borrow().bbox, tile_bbox), i))
         .filter(|(area, _)| *area > 0.0)
         .collect();
 
@@ -656,7 +650,11 @@ fn rank_assets_for_tile(assets: &[StacAsset], tile_bbox: [f64; 4], max: usize) -
 /// handing back area-ranked assets would silently change which scene wins an
 /// overlap. Restoring input order keeps `first` behaving exactly as it did
 /// before the cap existed.
-fn select_assets_for_cap(assets: &[StacAsset], tile_bbox: [f64; 4], max: usize) -> Vec<usize> {
+fn select_assets_for_cap<A: std::borrow::Borrow<StacAsset>>(
+    assets: &[A],
+    tile_bbox: [f64; 4],
+    max: usize,
+) -> Vec<usize> {
     let mut kept = rank_assets_for_tile(assets, tile_bbox, max);
     kept.sort_unstable();
     kept
@@ -737,6 +735,10 @@ pub fn tile_to_wgs84_bbox(z: u8, x: u32, y: u32) -> [f64; 4] {
 /// `max_total_items` bounds the total fetched so a single tile cannot spawn
 /// an unbounded number of remote COG opens.
 ///
+/// This function sends the search for exactly `bbox` and does not use the
+/// search cache. The per-tile path goes through [`search_for_tile`], which
+/// shares searches between tiles.
+///
 /// # Errors
 ///
 /// Returns [`TileServerError::StacError`] on HTTP or JSON failure.
@@ -748,16 +750,129 @@ pub async fn discover_assets_by_bbox(
     max_total_items: usize,
     bbox: [f64; 4],
 ) -> Result<Vec<StacAsset>> {
-    search_pages(
-        api_url,
-        collection,
-        asset_role,
-        max_items,
-        max_total_items,
-        bbox,
-        STAC_SEARCH_BUDGET,
-    )
-    .await
+    let scope = SearchScope::new(api_url, collection, asset_role, max_items, max_total_items);
+    search_pages(&scope, bbox, STAC_SEARCH_BUDGET)
+        .await
+        .map(|outcome| outcome.assets)
+}
+
+/// The search result one tile reads its assets from.
+struct TileSearch {
+    /// Shared with every tile that used the same search.
+    outcome: Arc<SearchOutcome>,
+    /// `true` when the search covered a whole grid cell, so it can hold
+    /// assets that do not touch this tile.
+    covers_cell: bool,
+}
+
+impl TileSearch {
+    /// The assets for the tile with bbox `tile_bbox`, in catalogue order.
+    fn assets_for(&self, tile_bbox: [f64; 4]) -> Vec<&StacAsset> {
+        self.outcome
+            .assets
+            .iter()
+            .filter(|asset| !self.covers_cell || bboxes_touch(asset.bbox, tile_bbox))
+            .collect()
+    }
+}
+
+/// Find the catalogue items for one tile, sharing searches between tiles.
+///
+/// A tile at least one grid cell wide searches its exact bbox. A smaller tile
+/// shares a cell with its neighbours, and what happens depends on what the
+/// cache knows about the source's cells:
+///
+/// - **Complete**: the tile searches the whole cell. Its neighbours reuse the
+///   result, so a viewport of small tiles costs a few upstream requests, not
+///   one per tile. Each tile keeps the assets that touch it.
+/// - **Cut off**: a cell result that the item limit cut off can miss the items
+///   a tile needs, so the tile searches its exact bbox, as it does without
+///   the cache.
+/// - **Not known**: the tile searches its exact bbox and does not wait for
+///   anything else. A cell search runs in the background to find out which of
+///   the two cases the source is.
+///
+/// If a source that was complete returns a cut-off cell, that one tile makes
+/// a second search for its exact bbox and the source changes to cut off.
+///
+/// A tile never gets fewer assets this way than from a search of its own
+/// bbox. It can get more: the cell result is filtered by each asset's bbox,
+/// and a catalogue matches on the item geometry, which can be smaller.
+async fn search_for_tile(
+    cache: &SearchCache,
+    scope: &SearchScope,
+    bbox: [f64; 4],
+) -> std::result::Result<TileSearch, Arc<TileServerError>> {
+    if !search_cache::shares_a_grid_cell(bbox) {
+        return exact_search(cache, scope, bbox).await;
+    }
+    let cell = search_cache::grid_aligned_bbox(bbox);
+    match cache.cells_are_complete(scope).await {
+        Some(true) => {
+            let outcome = cached_search(cache, scope, cell).await?;
+            if outcome.complete {
+                return Ok(TileSearch {
+                    outcome,
+                    covers_cell: true,
+                });
+            }
+            cache.record_cell_search(scope, false).await;
+        }
+        Some(false) => {}
+        None => {
+            let (cache, scope) = (cache.clone(), scope.clone());
+            tokio::spawn(async move {
+                if let Ok(outcome) = cached_search(&cache, &scope, cell).await {
+                    cache.record_cell_search(&scope, outcome.complete).await;
+                }
+            });
+        }
+    }
+    exact_search(cache, scope, bbox).await
+}
+
+/// Search exactly the tile's bbox. Every asset of the result is for the tile.
+async fn exact_search(
+    cache: &SearchCache,
+    scope: &SearchScope,
+    bbox: [f64; 4],
+) -> std::result::Result<TileSearch, Arc<TileServerError>> {
+    Ok(TileSearch {
+        outcome: cached_search(cache, scope, bbox).await?,
+        covers_cell: false,
+    })
+}
+
+/// Search exactly `bbox`, through the cache.
+async fn cached_search(
+    cache: &SearchCache,
+    scope: &SearchScope,
+    bbox: [f64; 4],
+) -> std::result::Result<Arc<SearchOutcome>, Arc<TileServerError>> {
+    cache
+        .get_or_search(SearchKey::new(scope, bbox), || {
+            search_pages(scope, bbox, STAC_SEARCH_BUDGET)
+        })
+        .await
+}
+
+/// Whether two WGS-84 bboxes overlap or share an edge.
+///
+/// This is the test a catalogue applies to a bbox search, so it keeps an asset
+/// that only touches the tile edge. An asset bbox that crosses the
+/// antimeridian has its west edge greater than its east edge. A bbox with a
+/// non-finite value cannot be tested, so the asset is kept.
+fn bboxes_touch(asset: [f64; 4], tile: [f64; 4]) -> bool {
+    if !asset.iter().chain(tile.iter()).all(|v| v.is_finite()) {
+        return true;
+    }
+    let lat = asset[1] <= tile[3] && asset[3] >= tile[1];
+    let lon = if asset[0] <= asset[2] {
+        asset[0] <= tile[2] && asset[2] >= tile[0]
+    } else {
+        tile[2] >= asset[0] || tile[0] <= asset[2]
+    };
+    lat && lon
 }
 
 /// Upper bound on the time one bbox search may take, all pages included.
@@ -769,18 +884,22 @@ pub async fn discover_assets_by_bbox(
 /// are used.
 const STAC_SEARCH_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// [`discover_assets_by_bbox`] with the time budget as a parameter.
+/// Run one bbox search against the catalogue, following `next` links.
+///
+/// The outcome is `complete` only when the catalogue shows that it has no
+/// more items for the bbox: the last page is shorter than the page size and
+/// has no `next` link. A full last page, the item cap, the page limit, the
+/// time budget and a failed page all leave it incomplete.
 async fn search_pages(
-    api_url: &str,
-    collection: &str,
-    asset_role: &str,
-    max_items: usize,
-    max_total_items: usize,
+    scope: &SearchScope,
     bbox: [f64; 4],
     budget: std::time::Duration,
-) -> Result<Vec<StacAsset>> {
+) -> Result<SearchOutcome> {
+    let (collection, asset_role) = (scope.collection(), scope.asset_role());
+    let (max_items, max_total_items) = (scope.max_items(), scope.max_total_items());
     let started = std::time::Instant::now();
-    let search_url = build_search_url(api_url);
+    let mut complete = false;
+    let search_url = build_search_url(scope.api_url());
     let client = stac_client()?;
 
     // Page size: at least 1, never more than the total cap.
@@ -921,16 +1040,22 @@ async fn search_pages(
         // catalogue returned, not the assets kept after the role filter. If it
         // counted assets, a full page with one item that lacks the role would
         // start a second request although `max_total_items` was never raised.
+        let upcoming = next_page_request(&body);
+        // The catalogue has no more items for this bbox when the page is
+        // short and names no next page.
+        let exhausted = raw_features < page_size && upcoming.is_none();
         if fetched >= max_total_items {
+            complete = exhausted && assets.len() <= max_total_items;
             assets.truncate(max_total_items);
             break;
         }
-        // A short page means the collection is exhausted for this bbox.
+        // A short page ends the search.
         if raw_features < page_size {
+            complete = exhausted;
             break;
         }
 
-        let Some(upcoming) = next_page_request(&body) else {
+        let Some(upcoming) = upcoming else {
             break;
         };
         // Refuse to repeat a request already sent: a `next` link that loops
@@ -944,7 +1069,7 @@ async fn search_pages(
         next = Some(upcoming);
     }
 
-    Ok(assets)
+    Ok(SearchOutcome { assets, complete })
 }
 
 /// Upper bound on pages followed per tile, so a misbehaving catalogue cannot
@@ -2346,6 +2471,9 @@ mod mock_api_tests {
     /// `/pages/search` serves two pages linked by a POST-style `body.token`;
     /// `/fail2/search` serves page one and then fails, to exercise the
     /// partial-result path.
+    ///
+    /// `/edge/search` serves one asset that sits inside the eastern tile
+    /// of a grid cell only.
     async fn mock_api() -> (String, Requests) {
         use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
         let requests: Requests = Arc::default();
@@ -2359,6 +2487,8 @@ mod mock_api_tests {
         };
         let two = requests.clone();
         let one = requests.clone();
+        let edge = requests.clone();
+        let dense = requests.clone();
         let pages = requests.clone();
         let fail2 = requests.clone();
         // The mock advertises its OWN /search as the next link's href: the
@@ -2448,6 +2578,55 @@ mod mock_api_tests {
                     async move {
                         log(r)(body).await;
                         Json(serde_json::json!({ "type": "FeatureCollection", "features": [item("a", 1.0)] }))
+                    }
+                }),
+            )
+            // Always a full page: as many items as the request's `limit`,
+            // each covering both z14 test tiles, and no `next` link.
+            .route(
+                "/dense/search",
+                post(move |body: Json<serde_json::Value>| {
+                    let r = dense.clone();
+                    async move {
+                        let limit = body.0["limit"].as_u64().unwrap_or(1);
+                        r.lock().unwrap().push(body.0);
+                        let features: Vec<serde_json::Value> = (0..limit)
+                            .map(|i| {
+                                let mut f = item(&format!("d{i}"), 0.0);
+                                f["bbox"] = serde_json::json!([13.9, 44.0, 14.1, 44.2]);
+                                f
+                            })
+                            .collect();
+                        Json(serde_json::json!({ "type": "FeatureCollection", "features": features }))
+                    }
+                }),
+            )
+            .route(
+                "/edge/search",
+                post(move |body: Json<serde_json::Value>| {
+                    let r = edge.clone();
+                    async move {
+                        log(r)(body).await;
+                        // Sits inside z14 tile x=8828 ([13.97461 .. 13.99658])
+                        // and OUTSIDE its neighbour x=8827 ([13.95264 .. 13.9765]).
+                        // Both tiles align to the same 0.05 deg cell, so a
+                        // cache that searched only one tile's real bbox would
+                        // answer the other tile with this tile's smaller result.
+                        Json(serde_json::json!({
+                            "type": "FeatureCollection",
+                            "features": [{
+                                "type": "Feature", "stac_version": "1.0.0", "id": "edge",
+                                "geometry": null,
+                                "bbox": [13.980, 44.080, 13.990, 44.085],
+                                "properties": { "datetime": "2024-01-01T00:00:00Z" },
+                                "links": [],
+                                "assets": { "visual": {
+                                    "href": "https://example.invalid/edge.tif",
+                                    "type": "image/tiff; application=geotiff; profile=cloud-optimized",
+                                    "roles": ["visual"]
+                                } }
+                            }]
+                        }))
                     }
                 }),
             )
@@ -2602,6 +2781,226 @@ mod mock_api_tests {
         assert_eq!(sent["bbox"], serde_json::json!([1.0, 2.0, 3.0, 4.0]));
     }
 
+    fn ids(assets: &[&StacAsset]) -> Vec<String> {
+        assets.iter().map(|a| a.id.clone()).collect()
+    }
+
+    fn own_cache() -> SearchCache {
+        SearchCache::new(std::time::Duration::from_secs(10), 64)
+    }
+
+    /// z14 x=8827 and x=8828 share the 0.05 deg cell [13.95, 44.05, 14.0, 44.1].
+    /// West is [13.95264, 44.0718, 13.97461, 44.08759], east is
+    /// [13.97461, 44.0718, 13.99658, 44.08759]. The `/edge` asset is
+    /// [13.980, 44.080, 13.990, 44.085]: inside east, outside west.
+    const WEST: (u8, u32, u32) = (14, 8827, 5952);
+    const EAST: (u8, u32, u32) = (14, 8828, 5952);
+
+    fn tile(t: (u8, u32, u32)) -> [f64; 4] {
+        tile_to_wgs84_bbox(t.0, t.1, t.2)
+    }
+
+    /// Wait for the background cell search of `scope` to record its result.
+    async fn cell_state(cache: &SearchCache, scope: &SearchScope) -> bool {
+        for _ in 0..500 {
+            if let Some(complete) = cache.cells_are_complete(scope).await {
+                return complete;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the cell search did not record a result within 5 s");
+    }
+
+    fn bboxes(requests: &Requests) -> Vec<serde_json::Value> {
+        let sent = requests.lock().unwrap();
+        sent.iter().map(|s| s["bbox"].clone()).collect()
+    }
+
+    /// Once the cache knows that a source's cells are complete, two tiles in
+    /// one grid cell use one search of the cell, and each tile keeps only the
+    /// assets that touch it.
+    ///
+    /// Regression: the first version keyed the cache on the cell but searched
+    /// one tile's bbox, so a neighbour got that tile's assets. The second
+    /// version searched the cell and gave every tile all of its assets.
+    #[tokio::test]
+    async fn tiles_in_one_grid_cell_share_one_search_and_keep_their_own_assets() {
+        let (base, requests) = mock_api().await;
+        let cache = own_cache();
+        let scope = SearchScope::new(&format!("{base}/edge"), "c", "visual", 7, 7);
+        let cell = serde_json::json!([13.95, 44.05, 14.0, 44.1]);
+
+        // Not known yet: the first tile gets its own search at once, and the
+        // cell search runs in the background.
+        let first = search_for_tile(&cache, &scope, tile(WEST)).await.unwrap();
+        assert!(!first.covers_cell);
+        assert!(cell_state(&cache, &scope).await, "1 of 7 items: complete");
+        let mut sent = bboxes(&requests);
+        sent.sort_by_key(ToString::to_string);
+        let mut want = vec![cell, serde_json::json!(tile(WEST))];
+        want.sort_by_key(ToString::to_string);
+        assert_eq!(sent, want);
+
+        let west = search_for_tile(&cache, &scope, tile(WEST)).await.unwrap();
+        let east = search_for_tile(&cache, &scope, tile(EAST)).await.unwrap();
+
+        assert_eq!(ids(&west.assets_for(tile(WEST))), Vec::<String>::new());
+        assert_eq!(ids(&east.assets_for(tile(EAST))), ["edge"]);
+        assert_eq!(requests.lock().unwrap().len(), 2, "no further request");
+    }
+
+    /// A cell search that the item limit cut off can miss a tile's items, so
+    /// the tiles of that source search their own bbox and make no more cell
+    /// searches.
+    #[tokio::test]
+    async fn a_source_with_cut_off_cells_searches_each_tile_exactly() {
+        let (base, requests) = mock_api().await;
+        let cache = own_cache();
+        // `/dense` always answers with a full page: 3 items for limit 3.
+        let scope = SearchScope::new(&format!("{base}/dense"), "c", "visual", 3, 3);
+
+        let west = search_for_tile(&cache, &scope, tile(WEST)).await.unwrap();
+        assert_eq!(ids(&west.assets_for(tile(WEST))), ["d0", "d1", "d2"]);
+        assert!(!cell_state(&cache, &scope).await, "3 of 3 items: cut off");
+        let east = search_for_tile(&cache, &scope, tile(EAST)).await.unwrap();
+        assert_eq!(ids(&east.assets_for(tile(EAST))), ["d0", "d1", "d2"]);
+
+        let mut sent = bboxes(&requests);
+        sent.sort_by_key(ToString::to_string);
+        let mut want = vec![
+            serde_json::json!([13.95, 44.05, 14.0, 44.1]),
+            serde_json::json!(tile(WEST)),
+            serde_json::json!(tile(EAST)),
+        ];
+        want.sort_by_key(ToString::to_string);
+        assert_eq!(
+            sent, want,
+            "one cell search, then one exact search per tile"
+        );
+    }
+
+    /// A source with complete cells meets a cell that is cut off: that tile
+    /// falls back to its exact search, and the source changes to cut off.
+    #[tokio::test]
+    async fn a_cut_off_cell_in_a_complete_source_falls_back_to_the_exact_search() {
+        let (base, requests) = mock_api().await;
+        let cache = own_cache();
+        let scope = SearchScope::new(&format!("{base}/dense"), "c", "visual", 3, 3);
+        cache.record_cell_search(&scope, true).await;
+
+        let west = search_for_tile(&cache, &scope, tile(WEST)).await.unwrap();
+
+        assert!(!west.covers_cell);
+        assert_eq!(ids(&west.assets_for(tile(WEST))), ["d0", "d1", "d2"]);
+        assert_eq!(
+            bboxes(&requests),
+            [
+                serde_json::json!([13.95, 44.05, 14.0, 44.1]),
+                serde_json::json!(tile(WEST)),
+            ]
+        );
+        assert_eq!(cache.cells_are_complete(&scope).await, Some(false));
+    }
+
+    /// A tile at least one cell wide has no neighbour to share with. It
+    /// searches its own bbox, and a repeat request reuses the result.
+    #[tokio::test]
+    async fn a_tile_wider_than_one_cell_searches_its_own_bbox_once() {
+        let (base, requests) = mock_api().await;
+        let cache = own_cache();
+        let scope = SearchScope::new(&format!("{base}/edge"), "c", "visual", 7, 7);
+        // z10 x=551 y=372 is [13.71094, 43.83453, 14.0625, 44.08759]: 0.35 deg wide.
+        let wide = tile_to_wgs84_bbox(10, 551, 372);
+
+        for _ in 0..2 {
+            let found = search_for_tile(&cache, &scope, wide).await.unwrap();
+            assert_eq!(ids(&found.assets_for(wide)), ["edge"]);
+        }
+
+        let sent = requests.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["bbox"], serde_json::json!(wide));
+    }
+
+    /// Two sources that differ only in `max_total_items` never share a result.
+    #[tokio::test]
+    async fn sources_with_different_search_parameters_do_not_share_results() {
+        let (base, requests) = mock_api().await;
+        let cache = own_cache();
+        let api = format!("{base}/edge");
+
+        // A wide tile: one exact search, and no background cell search.
+        let wide = tile_to_wgs84_bbox(10, 551, 372);
+        for max_total_items in [7, 64, 7, 64] {
+            let scope = SearchScope::new(&api, "c", "visual", 7, max_total_items);
+            search_for_tile(&cache, &scope, wide).await.unwrap();
+        }
+
+        assert_eq!(requests.lock().unwrap().len(), 2);
+    }
+
+    /// `complete` is true only when the catalogue shows it has no more items:
+    /// a last page shorter than the page size, with no `next` link.
+    #[tokio::test]
+    async fn search_reports_whether_the_catalogue_has_more_items() {
+        let (base, _) = mock_api().await;
+        let budget = std::time::Duration::from_secs(10);
+        // (route, page size, item cap, assets, complete)
+        let cases = [
+            ("two", 7, 7, 2, true),     // 2 of 7: short page, no next link
+            ("two", 2, 2, 2, false),    // 2 of 2: full page, more may exist
+            ("pages", 2, 64, 4, false), // last page is full
+            ("pages", 2, 3, 3, false),  // the cap dropped an item
+            ("fail2", 2, 64, 2, false), // page two failed
+        ];
+        for (route, max_items, max_total_items, assets, complete) in cases {
+            let scope = SearchScope::new(
+                &format!("{base}/{route}"),
+                "sentinel",
+                "visual",
+                max_items,
+                max_total_items,
+            );
+            let outcome = search_pages(&scope, [0.0; 4], budget).await.unwrap();
+            assert_eq!(
+                (outcome.assets.len(), outcome.complete),
+                (assets, complete),
+                "{route} limit={max_items} cap={max_total_items}"
+            );
+        }
+    }
+
+    #[test]
+    fn bboxes_touch_matches_a_catalogue_bbox_search() {
+        let tile = [10.0, 20.0, 11.0, 21.0];
+        assert!(bboxes_touch([10.5, 20.5, 12.0, 22.0], tile), "overlap");
+        assert!(bboxes_touch([11.0, 20.0, 12.0, 21.0], tile), "shared edge");
+        assert!(
+            bboxes_touch([0.0, 0.0, 30.0, 30.0], tile),
+            "contains the tile"
+        );
+        assert!(
+            !bboxes_touch([11.5, 20.0, 12.0, 21.0], tile),
+            "east of the tile"
+        );
+        assert!(
+            !bboxes_touch([10.0, 21.5, 11.0, 22.0], tile),
+            "north of the tile"
+        );
+
+        // An asset from 170 E across the antimeridian to 170 W.
+        let crossing = [170.0, -10.0, -170.0, 10.0];
+        assert!(bboxes_touch(crossing, [175.0, 0.0, 176.0, 1.0]));
+        assert!(bboxes_touch(crossing, [-175.0, 0.0, -174.0, 1.0]));
+        assert!(!bboxes_touch(crossing, [0.0, 0.0, 1.0, 1.0]));
+        assert!(!bboxes_touch(crossing, [175.0, 20.0, 176.0, 21.0]));
+
+        assert!(
+            bboxes_touch([f64::NAN, 0.0, 1.0, 1.0], tile),
+            "cannot test: keep"
+        );
+    }
+
     #[tokio::test]
     async fn discover_assets_reports_http_and_shape_errors() {
         let (base, _) = mock_api().await;
@@ -2650,7 +3049,7 @@ mod mock_api_tests {
             .await
             .unwrap();
         if let Some(dynamic) = source.dynamic.as_mut() {
-            dynamic.api_url = format!("{base}/down");
+            dynamic.scope = SearchScope::new(&format!("{base}/down"), "sentinel", "visual", 1, 1);
         }
         assert!(source.get_tile(10, 163, 395).await.unwrap().is_none());
     }
@@ -2943,17 +3342,11 @@ max_total_items = 200
         let (base, requests) = mock_api().await;
         let api = format!("{base}/slow");
 
-        let assets = search_pages(
-            &api,
-            "sentinel",
-            "visual",
-            2,
-            64,
-            [0.0; 4],
-            std::time::Duration::ZERO,
-        )
-        .await
-        .unwrap();
+        let scope = SearchScope::new(&api, "sentinel", "visual", 2, 64);
+        let assets = search_pages(&scope, [0.0; 4], std::time::Duration::ZERO)
+            .await
+            .unwrap()
+            .assets;
 
         let ids: Vec<&str> = assets.iter().map(|a| a.id.as_str()).collect();
         assert_eq!(ids, ["a", "b"]);
@@ -2968,17 +3361,11 @@ max_total_items = 200
         let api = format!("{base}/slow");
 
         let started = std::time::Instant::now();
-        let assets = search_pages(
-            &api,
-            "sentinel",
-            "visual",
-            2,
-            64,
-            [0.0; 4],
-            std::time::Duration::from_millis(150),
-        )
-        .await
-        .unwrap();
+        let scope = SearchScope::new(&api, "sentinel", "visual", 2, 64);
+        let assets = search_pages(&scope, [0.0; 4], std::time::Duration::from_millis(150))
+            .await
+            .unwrap()
+            .assets;
 
         let ids: Vec<&str> = assets.iter().map(|a| a.id.as_str()).collect();
         assert_eq!(ids, ["a", "b"]);
