@@ -118,7 +118,7 @@ catalogs:
     '@tanstack/query-db-collection': ^1.5.3
     # Exact pin: a caret on a prerelease lets pnpm pick a later rc build and
     # install a second @tanstack/db copy next to the one query-db-collection uses.
-    '@tanstack/vue-db': 1.0.0-rc.1.6
+    '@tanstack/vue-db': 1.0.0-rc.1.7
     '@tanstack/vue-query': ^5.108.4
     '@tmcw/togeojson': ^7.1.4
     '@types/geojson': ^7946.0.16

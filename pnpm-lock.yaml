@@ -218,8 +218,8 @@ catalogs:
       specifier: ^1.5.3
       version: 1.5.3
     '@tanstack/vue-db':
-      specifier: 1.0.0-rc.1.6
-      version: 1.0.0-rc.1.6
+      specifier: 1.0.0-rc.1.7
+      version: 1.0.0-rc.1.7
     '@tanstack/vue-query':
       specifier: ^5.108.4
       version: 5.108.4
@@ -468,10 +468,10 @@ importers:
         version: 1.3.0(@tanstack/ai@1.11.0(zod@4.6.7))(vue@3.6.0-rc.17(typescript@6.0.3))(zod@4.6.7)
       '@tanstack/query-db-collection':
         specifier: catalog:client
-        version: 1.5.3(@tanstack/db@1.0.0-rc.1.6(typescript@6.0.3))(@tanstack/query-core@5.108.4)(typescript@6.0.3)
+        version: 1.5.3(@tanstack/db@1.0.0-rc.1.7(typescript@6.0.3))(@tanstack/query-core@5.108.4)(typescript@6.0.3)
       '@tanstack/vue-db':
         specifier: catalog:client
-        version: 1.0.0-rc.1.6(typescript@6.0.3)(vue@3.6.0-rc.17(typescript@6.0.3))
+        version: 1.0.0-rc.1.7(typescript@6.0.3)(vue@3.6.0-rc.17(typescript@6.0.3))
       '@tanstack/vue-query':
         specifier: catalog:client
         version: 5.108.4(vue@3.6.0-rc.17(typescript@6.0.3))
@@ -3174,16 +3174,16 @@ packages:
       '@opentelemetry/api':
         optional: true
 
-  '@tanstack/db-ivm@1.0.0-rc.1.4':
-    resolution: {integrity: sha512-PXBT6DEf2/kzjK98EDvazqpNHdd6/j8Li9IJ44iEB8gSMfldKX+IjhqvrwHiU2Inc+Q8o9ZJVxu4FTT23cbY0g==}
+  '@tanstack/db-ivm@1.0.0-rc.1.5':
+    resolution: {integrity: sha512-sbqG4Gveqq9Ivrqapan0CaYAqrplYXVYmqv5bG2lw85/Y8QvUrlUbOFm2Dx7aEHOs6grE5H7G9S+TxPdK5E59A==}
     peerDependencies:
       typescript: '>=4.7'
     peerDependenciesMeta:
       typescript:
         optional: true
 
-  '@tanstack/db@1.0.0-rc.1.6':
-    resolution: {integrity: sha512-2cA5+/+AKBJmyt3nsVipp+BBPBtxJD5fh3sAwBUlgo0c4k7ZvHf8IP/DPLnx4/mHGNjFS39gKrrfVARnFIF+cw==}
+  '@tanstack/db@1.0.0-rc.1.7':
+    resolution: {integrity: sha512-Su40m34/IhJv+EUZHGbS5Qc9/3HQt559c9CexmvUSKfLzZclTzmmZ2lO4VGMAzp5DyxTZzgpRP2aQKve+FDxiA==}
     peerDependencies:
       typescript: '>=4.7'
     peerDependenciesMeta:
@@ -3233,8 +3233,8 @@ packages:
   '@tanstack/virtual-core@3.19.16':
     resolution: {integrity: sha512-bdHBFIYGLvR/yb7slnoR+PdbgxBnLG2emsjxpOrXBbY9scz6hNyCYJqA2oXEF/xOYcy8iyxO413qMgBbwkBjmQ==}
 
-  '@tanstack/vue-db@1.0.0-rc.1.6':
-    resolution: {integrity: sha512-0wkuqlKtMgnBN+Yz5+ou2whBRVPl7Nxv0o6VmO3FNVwwQl+r/N4aLo12tYc/oW3GchZKqnj4xu31Aq9eDq3OGw==}
+  '@tanstack/vue-db@1.0.0-rc.1.7':
+    resolution: {integrity: sha512-ODW03MEHuGlZpLcSMHAgyg8UOnFbWIF6JWe1zxcZHC/AtCHceQBTkqEshPoqUQRYN3Vcc5gDQLTWqk+84IsMtA==}
     peerDependencies:
       vue: 3.6.0-rc.17
 
@@ -4886,10 +4886,6 @@ packages:
 
   fraction.js@5.3.4:
     resolution: {integrity: sha512-1X1NTtiJphryn/uLQz3whtY6jK3fTqoE3ohKs0tT+Ujr1W59oopxmoEh7Lu5p6vBaPbgoM0bzveAW4Qi5RyWDQ==}
-
-  fractional-indexing@3.4.0:
-    resolution: {integrity: sha512-8J3glhz2rrpKG6KmI7wmJo3zH1VjeOpN+vTJSw1fOyO+Viqq3zX6/5NGh6oaZB2qIAYdOYuu5Dz9xp4faOO0Pg==}
-    engines: {node: ^14.13.1 || >=16.0.0}
 
   framer-motion@14.14.0:
     resolution: {integrity: sha512-fidRX0VzkZdA9OovFiBSzJtt9/jLcJpna78Z+KCqQQZIWoIpN3tOhEXAhhAw/FObUUh+o3Y18yx1F4BP0mVJ8Q==}
@@ -10476,16 +10472,14 @@ snapshots:
     transitivePeerDependencies:
       - zod
 
-  '@tanstack/db-ivm@1.0.0-rc.1.4(typescript@6.0.3)':
-    dependencies:
-      fractional-indexing: 3.4.0
+  '@tanstack/db-ivm@1.0.0-rc.1.5(typescript@6.0.3)':
     optionalDependencies:
       typescript: 6.0.3
 
-  '@tanstack/db@1.0.0-rc.1.6(typescript@6.0.3)':
+  '@tanstack/db@1.0.0-rc.1.7(typescript@6.0.3)':
     dependencies:
       '@standard-schema/spec': 1.1.0
-      '@tanstack/db-ivm': 1.0.0-rc.1.4(typescript@6.0.3)
+      '@tanstack/db-ivm': 1.0.0-rc.1.5(typescript@6.0.3)
       '@tanstack/pacer-lite': 0.3.0
     optionalDependencies:
       typescript: 6.0.3
@@ -10502,10 +10496,10 @@ snapshots:
 
   '@tanstack/query-core@5.108.4': {}
 
-  '@tanstack/query-db-collection@1.5.3(@tanstack/db@1.0.0-rc.1.6(typescript@6.0.3))(@tanstack/query-core@5.108.4)(typescript@6.0.3)':
+  '@tanstack/query-db-collection@1.5.3(@tanstack/db@1.0.0-rc.1.7(typescript@6.0.3))(@tanstack/query-core@5.108.4)(typescript@6.0.3)':
     dependencies:
       '@standard-schema/spec': 1.1.0
-      '@tanstack/db': 1.0.0-rc.1.6(typescript@6.0.3)
+      '@tanstack/db': 1.0.0-rc.1.7(typescript@6.0.3)
       '@tanstack/query-core': 5.108.4
     optionalDependencies:
       typescript: 6.0.3
@@ -10514,9 +10508,9 @@ snapshots:
 
   '@tanstack/virtual-core@3.19.16': {}
 
-  '@tanstack/vue-db@1.0.0-rc.1.6(typescript@6.0.3)(vue@3.6.0-rc.17(typescript@6.0.3))':
+  '@tanstack/vue-db@1.0.0-rc.1.7(typescript@6.0.3)(vue@3.6.0-rc.17(typescript@6.0.3))':
     dependencies:
-      '@tanstack/db': 1.0.0-rc.1.6(typescript@6.0.3)
+      '@tanstack/db': 1.0.0-rc.1.7(typescript@6.0.3)
       vue: 3.6.0-rc.17(typescript@6.0.3)
     transitivePeerDependencies:
       - typescript
@@ -12324,8 +12318,6 @@ snapshots:
       web-streams-polyfill: 4.0.0-beta.3
 
   fraction.js@5.3.4: {}
-
-  fractional-indexing@3.4.0: {}
 
   framer-motion@14.14.0:
     dependencies:
