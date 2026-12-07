@@ -281,6 +281,12 @@ ttl_seconds = 3600
 # asset_role = "visual"       # STAC asset role to match (default: "visual")
 # dynamic = false              # false = discover at startup only (default)
 # max_items = 100              # max items to discover (default: 100)
+# # Optional, for dynamic = true. See the STAC guide, "Tuning the dynamic mosaic".
+# datetime = "2024-06-01T00:00:00Z"  # one RFC 3339 instant: pin a time-series collection
+# max_total_items = 300        # follow `next` links up to this many items (default: max_items)
+# mosaic_max_assets = 8        # composite at most this many assets per tile (default: 0 = no limit)
+# search_bbox_pad = 0.02       # degrees added to the search box (default: 0)
+# mosaic_seam_fill = true      # fill 1 to 3 pixel seams between assets (default: false)
 
 # ============================================================================
 # GLOBAL RASTER SETTINGS (optional, requires --features raster)
