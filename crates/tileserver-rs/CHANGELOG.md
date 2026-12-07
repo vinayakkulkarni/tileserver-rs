@@ -1,5 +1,29 @@
 # Changelog
 
+## [2.42.0](https://github.com/vinayakkulkarni/tileserver-rs/compare/v2.41.5...v2.42.0) (2026-12-07)
+
+
+### Features
+
+* **mosaic:** add `mosaic_seam_fill` to close sub-pixel seams between rotated-grid neighbours ([#1731](https://github.com/vinayakkulkarni/tileserver-rs/issues/1731)) ([0fead37](https://github.com/vinayakkulkarni/tileserver-rs/commit/0fead37e98e6a88a40b55a1badca00caf54240a9))
+* **stac:** add `search_bbox_pad` to recover under-reported footprints ([#1739](https://github.com/vinayakkulkarni/tileserver-rs/issues/1739)) ([ceb7b95](https://github.com/vinayakkulkarni/tileserver-rs/commit/ceb7b95e7731869839e66eda9b3f00148caf3372))
+* **stac:** cap per-tile mosaic fan-out with `mosaic_max_assets` ([#1737](https://github.com/vinayakkulkarni/tileserver-rs/issues/1737)) ([0925055](https://github.com/vinayakkulkarni/tileserver-rs/commit/092505558f158203943f5fc05fb23bace129886e))
+* **stac:** coalesce identical bbox searches across a viewport ([#1735](https://github.com/vinayakkulkarni/tileserver-rs/issues/1735)) ([f55607e](https://github.com/vinayakkulkarni/tileserver-rs/commit/f55607ef1edfa2cd6f55e0c10ff3f2b51cb4ecb4))
+* **stac:** pin a source to one instant with `datetime` ([#1736](https://github.com/vinayakkulkarni/tileserver-rs/issues/1736)) ([5281c2f](https://github.com/vinayakkulkarni/tileserver-rs/commit/5281c2f0dfa70cc3ed8431e3f5c84971e0224f79))
+
+
+### Bug Fixes
+
+* **manager:** route raster tiles through the global tile cache ([#1732](https://github.com/vinayakkulkarni/tileserver-rs/issues/1732)) ([567e14d](https://github.com/vinayakkulkarni/tileserver-rs/commit/567e14d8d8383e78c3319381618e22885d4e7e36))
+* **stac:** canonicalize S3 asset hrefs, enforce the zoom window on the dynamic path ([#1738](https://github.com/vinayakkulkarni/tileserver-rs/issues/1738)) ([3207890](https://github.com/vinayakkulkarni/tileserver-rs/commit/32078902f0130879105fc34d893e8341a20211dc))
+* **stac:** paginate dynamic bbox-search across `links[rel=next]` ([#1733](https://github.com/vinayakkulkarni/tileserver-rs/issues/1733)) ([81441c6](https://github.com/vinayakkulkarni/tileserver-rs/commit/81441c6a43ffd27d5340caf3d4604c5f7c2556c1))
+* **stac:** retry transient search failures; never cache blank tiles ([#1734](https://github.com/vinayakkulkarni/tileserver-rs/issues/1734)) ([f427e64](https://github.com/vinayakkulkarni/tileserver-rs/commit/f427e647abb0152233d5de814f79ae7000ed8aca))
+
+
+### Documentation
+
+* **stac:** describe the mosaic keys and the shared-search rules ([#1772](https://github.com/vinayakkulkarni/tileserver-rs/issues/1772)) ([183a6d6](https://github.com/vinayakkulkarni/tileserver-rs/commit/183a6d6ec293df8e65a5d436b10a9a37d2cb50a2))
+
 ## [2.41.5](https://github.com/vinayakkulkarni/tileserver-rs/compare/v2.41.4...v2.41.5) (2026-11-26)
 
 
