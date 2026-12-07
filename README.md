@@ -46,7 +46,7 @@ Numbers are from the October 2026 quiet-host benchmarks, including the rows wher
 - **MLT (MapLibre Tiles)** - Serve and transcode MLT tiles with MLT↔MVT on-the-fly conversion (feature-gated)
 - **PostgreSQL Out-DB Rasters** - Serve VRT/COG tiles via PostGIS functions with dynamic filtering
 - **OGC API Features** - PostGIS tables as OGC-spec collections: read, filter with CQL2, transform CRS, write (CRUD), and introspect schemas
-- **STAC Catalog Sources** - Serve COGs directly from any STAC API (static, dynamic per-tile bbox, multi-asset mosaic)
+- **STAC Catalog Sources** - Serve COGs directly from any STAC API (static, dynamic per-tile bbox with pagination, time pinning, multi-asset mosaic)
 - **SFTP Sources** - Serve PMTiles straight over SSH (`sftp://` URLs) with key-based auth (feature-gated)
 - **Static Map Images** - Create embeddable map screenshots (like Mapbox/Maptiler Static API)
 - **Embeddable Maps & OG Images** - `/embed/{style}` iframe pages with postMessage API + `/og/{style}` social cards

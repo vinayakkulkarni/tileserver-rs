@@ -300,7 +300,7 @@ export function useMarketingPage() {
       icon: Satellite,
       title: 'STAC Catalog Sources',
       description:
-        'Point at any STAC API (Element84, Planetary Computer, USGS) and serve COGs as tiles. Static discovery, dynamic per-tile bbox search, and multi-asset mosaic compositing: all without preprocessing.',
+        'Point at any STAC API (Element84, Planetary Computer, USGS) and serve COGs as tiles. Static discovery, dynamic per-tile bbox search with pagination, time pinning, and multi-asset mosaic compositing: all without preprocessing.',
       category: 'Data formats',
     },
     {
