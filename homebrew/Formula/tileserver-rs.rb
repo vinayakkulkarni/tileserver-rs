@@ -4,7 +4,7 @@
 class TileserverRs < Formula
   desc "High-performance vector tile server with native MapLibre rendering"
   homepage "https://github.com/vinayakkulkarni/tileserver-rs"
-  version "2.41.5"
+  version "2.42.0"
   license "MIT"
 
   # The released binary is dynamically linked against these Homebrew
@@ -16,7 +16,7 @@ class TileserverRs < Formula
   on_macos do
     if Hardware::CPU.arm?
       url "https://github.com/vinayakkulkarni/tileserver-rs/releases/download/v#{version}/tileserver-rs-aarch64-apple-darwin.tar.gz"
-      sha256 "600dd7f1c4a542641346dcc087f1f61ce08b9b3236f8ba85367ee3fce2b233bc"
+      sha256 "8806ce68debd2f85f7fcd279abcac19a44816cda544f44816697832f7afd3701"
     elsif Hardware::CPU.intel?
       url "https://github.com/vinayakkulkarni/tileserver-rs/releases/download/v#{version}/tileserver-rs-x86_64-apple-darwin.tar.gz"
       sha256 "TODO"
@@ -26,10 +26,10 @@ class TileserverRs < Formula
   on_linux do
     if Hardware::CPU.arm?
       url "https://github.com/vinayakkulkarni/tileserver-rs/releases/download/v#{version}/tileserver-rs-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "7df5d1fe006df895cb4d9214fd234605fafe5459e334c5fdf48cd7970451bee0"
+      sha256 "8b692c8d6450b7d6702788145447df0bf78db9977b723817a524de19a719da2f"
     elsif Hardware::CPU.intel?
       url "https://github.com/vinayakkulkarni/tileserver-rs/releases/download/v#{version}/tileserver-rs-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "8444ca63573d769f3d98f82d6610f3c8c9eb2aeaa35354ae27aa0658b85c54ba"
+      sha256 "549b20b6d9c5013f3b2d4c1ae537b2a1373f820046370425dac4e1585bc342ac"
     end
   end
 
