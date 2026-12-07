@@ -195,6 +195,17 @@ impl StacSource {
         x: u32,
         y: u32,
     ) -> Result<Option<TileData>> {
+        // Honour the source's declared zoom window. Without this guard `minzoom`
+        // is TileJSON-advisory only on the dynamic path and a non-conforming
+        // client can drive a z0 request into a full continental fan-out the
+        // config never promised to serve.
+        //
+        // Placed before discovery so a rejected zoom issues no upstream
+        // `/search` at all.
+        if z < self.metadata.minzoom || z > self.metadata.maxzoom {
+            return Ok(None);
+        }
+
         let bbox = tile_to_wgs84_bbox(z, x, y);
         let assets = match discover_assets_by_bbox(
             &cfg.api_url,
@@ -356,6 +367,110 @@ pub fn extract_assets_from_item_collection(
     Ok(assets)
 }
 
+/// Canonicalise an S3 asset href to a single host form.
+///
+/// The same object is frequently reachable under two equivalent S3 URL
+/// shapes: the *virtual-hosted* form
+/// (`https://<bucket>.s3.<region>.amazonaws.com/<key>`) and the *path-style*
+/// form (`https://s3.<region>.amazonaws.com/<bucket>/<key>`). A STAC API may
+/// return either form for the same asset, and the same COG can appear under
+/// both across a catalogue.
+///
+/// Downstream the href is used as a cache key (dataset cache, tile cache), so
+/// two spellings of one object become two cache entries: double the open
+/// handles for one COG, and no reuse between them. Canonicalising the href the
+/// moment it enters a [`StacAsset`] guarantees the same COG always maps to the
+/// same key, on every tile, in every viewport, across sessions.
+///
+/// The rewrite is deterministic and targeted: only path-style S3 HTTPS URLs
+/// whose host is exactly `s3[.<region>].amazonaws.com` are converted to the
+/// virtual-hosted form. Every other URL — including virtual-hosted S3 URLs and
+/// non-S3 hosts — is returned unchanged, so this is a no-op for catalogues
+/// that already use one consistent form.
+///
+/// A URL is also left unchanged when the rewrite would stop it from working:
+///
+/// - The bucket name is not a single DNS label (it has a dot, an upper-case
+///   letter or an underscore). The S3 wildcard certificate covers one label
+///   only, so `my.bucket.s3.<region>.amazonaws.com` fails TLS verification.
+/// - The URL is presigned. The signature covers the host, so a new host makes
+///   S3 reject the request.
+/// - The URL has a port or user info, which the virtual-hosted form built here
+///   does not carry.
+#[must_use]
+pub(crate) fn canonicalize_asset_href(href: &str) -> String {
+    // This runs once per asset per tile. Almost no href is a path-style S3
+    // URL, so reject the common case before paying for a URL parse.
+    if !href.starts_with("https://s3.") {
+        return href.to_string();
+    }
+    let Ok(url) = url::Url::parse(href) else {
+        return href.to_string();
+    };
+    if url.port().is_some() || !url.username().is_empty() || url.password().is_some() {
+        return href.to_string();
+    }
+    if url.query_pairs().any(|(name, _)| is_signature_param(&name)) {
+        return href.to_string();
+    }
+    let Some(host) = url.host_str() else {
+        return href.to_string();
+    };
+    // Only `s3.amazonaws.com` / `s3.<region>.amazonaws.com` are path-style hosts.
+    let is_path_style_s3 =
+        host == "s3.amazonaws.com" || (host.starts_with("s3.") && host.ends_with(".amazonaws.com"));
+    if !is_path_style_s3 {
+        return href.to_string();
+    }
+    // Split the first path segment (the bucket) from the object key. An empty
+    // bucket or key means the URL is not a well-formed path-style S3 URL, so
+    // leave it untouched rather than mangling it.
+    let path = url.path().trim_start_matches('/');
+    let Some((bucket, key)) = path.split_once('/') else {
+        return href.to_string();
+    };
+    if key.is_empty() || !is_virtual_hostable_bucket(bucket) {
+        return href.to_string();
+    }
+    // `s3.<region>.amazonaws.com` -> `<bucket>.s3.<region>.amazonaws.com`.
+    // For the region-less `s3.amazonaws.com`, keep it region-less:
+    // `<bucket>.s3.amazonaws.com`.
+    let suffix = host.strip_prefix("s3.").unwrap_or(host);
+    let mut out = format!("https://{bucket}.s3.{suffix}/{key}");
+    // `url.path()` drops the query and fragment, so re-attach them: a signed
+    // or versioned URL must keep them or the rewrite would corrupt it.
+    if let Some(query) = url.query() {
+        out.push('?');
+        out.push_str(query);
+    }
+    if let Some(fragment) = url.fragment() {
+        out.push('#');
+        out.push_str(fragment);
+    }
+    out
+}
+
+/// Whether `bucket` can be the first label of a virtual-hosted S3 host.
+///
+/// It must be one DNS label: 3 to 63 characters from `a-z`, `0-9` and `-`,
+/// with a letter or digit at each end. A dot is the important exclusion: the
+/// S3 certificate is `*.s3.<region>.amazonaws.com`, and a wildcard matches one
+/// label, so a dotted bucket fails TLS verification in the virtual-hosted form
+/// while its path-style URL works.
+fn is_virtual_hostable_bucket(bucket: &str) -> bool {
+    let bytes = bucket.as_bytes();
+    let is_alnum = |b: &u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    (3..=63).contains(&bytes.len())
+        && bytes.first().is_some_and(is_alnum)
+        && bytes.last().is_some_and(is_alnum)
+        && bytes.iter().all(|b| is_alnum(b) || *b == b'-')
+}
+
+/// Whether a query parameter marks a presigned S3 URL (SigV4 or SigV2).
+fn is_signature_param(name: &str) -> bool {
+    name.eq_ignore_ascii_case("X-Amz-Signature") || name == "Signature"
+}
+
 /// Extract a single COG asset from a typed [`stac::Item`], first by
 /// `asset_role`, then by COG/GeoTIFF MIME type.
 ///
@@ -373,7 +488,7 @@ pub fn extract_cog_asset_from_item(item: &stac::Item, asset_role: &str) -> Optio
 
     Some(StacAsset {
         id: item.id.clone(),
-        href: asset.href.clone(),
+        href: canonicalize_asset_href(&asset.href),
         bbox,
         title: asset.title.clone().unwrap_or_else(|| {
             if item.id.is_empty() {
@@ -985,6 +1100,109 @@ mod tests {
     fn test_is_stac_api_url_false() {
         assert!(!is_stac_api_url("/local/path"));
         assert!(!is_stac_api_url("s3://bucket/path"));
+    }
+
+    #[test]
+    fn test_canonicalize_asset_href_path_style_to_virtual_hosted() {
+        // The two spellings of the same object must collapse to ONE form.
+        let path_style = "https://s3.us-west-2.amazonaws.com/io-10m-annual-lulc/36U_2023.tif";
+        let virtual_hosted = "https://io-10m-annual-lulc.s3.us-west-2.amazonaws.com/36U_2023.tif";
+        assert_eq!(canonicalize_asset_href(path_style), virtual_hosted);
+        // Idempotent: canonicalising the canonical form is a no-op.
+        assert_eq!(canonicalize_asset_href(virtual_hosted), virtual_hosted);
+    }
+
+    #[test]
+    fn test_canonicalize_asset_href_regionless() {
+        assert_eq!(
+            canonicalize_asset_href("https://s3.amazonaws.com/bucket/key.tif"),
+            "https://bucket.s3.amazonaws.com/key.tif"
+        );
+    }
+
+    #[test]
+    fn test_canonicalize_asset_href_leaves_non_path_style_untouched() {
+        // Virtual-hosted S3 host (no `s3.` prefix on the host).
+        let vh = "https://io-10m-annual-lulc.s3.us-west-2.amazonaws.com/36U_2023.tif";
+        assert_eq!(canonicalize_asset_href(vh), vh);
+        // Non-S3 hosts are never rewritten.
+        for href in [
+            "https://example.com/cog.tif",
+            "https://storage.googleapis.com/bucket/cog.tif",
+            "http://s3.us-west-2.amazonaws.com/bucket/key.tif",
+            "/vsicurl/https://s3.us-west-2.amazonaws.com/bucket/key.tif",
+            "s3://bucket/key.tif",
+        ] {
+            assert_eq!(canonicalize_asset_href(href), href, "unchanged: {href}");
+        }
+    }
+
+    #[test]
+    fn test_canonicalize_asset_href_malformed_path_style_untouched() {
+        // No bucket/key boundary, or empty bucket, must not be mangled.
+        for href in [
+            "https://s3.us-west-2.amazonaws.com",
+            "https://s3.us-west-2.amazonaws.com/",
+            "https://s3.us-west-2.amazonaws.com/bucketonly",
+        ] {
+            assert_eq!(canonicalize_asset_href(href), href, "unchanged: {href}");
+        }
+    }
+
+    #[test]
+    fn test_canonicalize_asset_href_preserves_query_and_fragment() {
+        // A versioned URL must survive the rewrite intact: the query is part of
+        // the object's identity, so dropping it would address the wrong object.
+        // `Url::path()` excludes both, so this guards the re-attachment.
+        assert_eq!(
+            canonicalize_asset_href(
+                "https://s3.us-west-2.amazonaws.com/bucket/key.tif?versionId=v1&partNumber=2"
+            ),
+            "https://bucket.s3.us-west-2.amazonaws.com/key.tif?versionId=v1&partNumber=2"
+        );
+        assert_eq!(
+            canonicalize_asset_href("https://s3.us-west-2.amazonaws.com/bucket/key.tif#frag"),
+            "https://bucket.s3.us-west-2.amazonaws.com/key.tif#frag"
+        );
+    }
+
+    #[test]
+    fn test_canonicalize_asset_href_keeps_buckets_that_are_not_one_dns_label() {
+        // `my.bucket.s3.us-west-2.amazonaws.com` does not match the S3 wildcard
+        // certificate, so the path-style URL is the only one that works.
+        for href in [
+            "https://s3.us-west-2.amazonaws.com/my.bucket/key.tif",
+            "https://s3.amazonaws.com/data.example.org/a/b.tif",
+            "https://s3.us-west-2.amazonaws.com/MyBucket/key.tif",
+            "https://s3.us-west-2.amazonaws.com/my_bucket/key.tif",
+            "https://s3.us-west-2.amazonaws.com/-bucket/key.tif",
+            "https://s3.us-west-2.amazonaws.com/bucket-/key.tif",
+            "https://s3.us-west-2.amazonaws.com/ab/key.tif",
+        ] {
+            assert_eq!(canonicalize_asset_href(href), href, "unchanged: {href}");
+        }
+    }
+
+    #[test]
+    fn test_canonicalize_asset_href_keeps_presigned_urls() {
+        // The signature covers the host. A rewritten host gives HTTP 403.
+        for href in [
+            "https://s3.us-west-2.amazonaws.com/bucket/key.tif?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-SignedHeaders=host&X-Amz-Signature=abc123",
+            "https://s3.us-west-2.amazonaws.com/bucket/key.tif?x-amz-signature=abc123",
+            "https://s3.amazonaws.com/bucket/key.tif?AWSAccessKeyId=AKIA&Expires=1&Signature=abc",
+        ] {
+            assert_eq!(canonicalize_asset_href(href), href, "unchanged: {href}");
+        }
+    }
+
+    #[test]
+    fn test_canonicalize_asset_href_keeps_port_and_user_info() {
+        for href in [
+            "https://s3.us-west-2.amazonaws.com:8443/bucket/key.tif",
+            "https://user:pw@s3.us-west-2.amazonaws.com/bucket/key.tif",
+        ] {
+            assert_eq!(canonicalize_asset_href(href), href, "unchanged: {href}");
+        }
     }
 
     #[test]
@@ -1939,6 +2157,63 @@ mod mock_api_tests {
         assert!(
             err.to_string().contains("'collection' is required"),
             "{err}"
+        );
+    }
+
+    // ---- zoom window enforcement on the dynamic path ----
+
+    fn config_with_zoom(api: &str, minzoom: u8, maxzoom: u8) -> SourceConfig {
+        let mut cfg = config(api, true);
+        cfg.minzoom = Some(minzoom);
+        cfg.maxzoom = Some(maxzoom);
+        cfg
+    }
+
+    #[tokio::test]
+    async fn dynamic_tile_below_minzoom_returns_none_without_search() {
+        let (base, requests) = mock_api().await;
+        let source = StacSource::new(&config_with_zoom(&format!("{base}/one"), 3, 18))
+            .await
+            .unwrap();
+        // Construction runs the startup probe; only per-tile requests matter.
+        requests.lock().unwrap().clear();
+
+        assert!(source.get_tile(2, 1, 1).await.unwrap().is_none());
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "the zoom guard fires before discovery -- no /search may be sent"
+        );
+    }
+
+    #[tokio::test]
+    async fn dynamic_tile_above_maxzoom_returns_none_without_search() {
+        let (base, requests) = mock_api().await;
+        let source = StacSource::new(&config_with_zoom(&format!("{base}/one"), 0, 14))
+            .await
+            .unwrap();
+        requests.lock().unwrap().clear();
+
+        assert!(source.get_tile(15, 1, 1).await.unwrap().is_none());
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "no /search for a tile beyond maxzoom"
+        );
+    }
+
+    #[tokio::test]
+    async fn dynamic_tile_inside_the_zoom_window_still_searches() {
+        // The guard must not overshoot into never serving. A tile inside the
+        // declared window still reaches upstream.
+        let (base, requests) = mock_api().await;
+        let source = StacSource::new(&config_with_zoom(&format!("{base}/one"), 0, 18))
+            .await
+            .unwrap();
+        requests.lock().unwrap().clear();
+
+        let _ = source.get_tile(10, 163, 395).await;
+        assert!(
+            !requests.lock().unwrap().is_empty(),
+            "an in-window tile must still issue a /search"
         );
     }
 }
