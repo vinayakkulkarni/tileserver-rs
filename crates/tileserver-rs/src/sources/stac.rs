@@ -67,8 +67,13 @@ struct DynamicConfig {
     collection: String,
     /// Asset role used to pick the COG asset out of returned items.
     asset_role: String,
-    /// Upper bound on items inspected per tile.
+    /// Page size for each STAC `/search` request (the `limit` sent on the wire).
+    /// The total number of items fetched per tile is bounded by
+    /// `max_total_items`, which may span several pages.
     max_items: usize,
+    /// Upper bound on the TOTAL number of items fetched per tile across all
+    /// pages. Bounds the number of remote COG opens a single tile can trigger.
+    max_total_items: usize,
     /// Hard cap on assets opened and rendered per tile (0 = unlimited).
     mosaic_max_assets: usize,
     /// Base SourceConfig cloned into each ad-hoc [`CogSource`].
@@ -115,6 +120,10 @@ impl StacSource {
                 collection: collection.to_string(),
                 asset_role: asset_role.to_string(),
                 max_items,
+                // Unset means "one request": the cap is the page size. Only a
+                // user who raises `max_total_items` above `max_items` opts
+                // into pagination.
+                max_total_items: config.max_total_items.unwrap_or(max_items),
                 mosaic_max_assets: config.mosaic_max_assets,
                 template: config.clone(),
             })
@@ -212,6 +221,7 @@ impl StacSource {
             &cfg.collection,
             &cfg.asset_role,
             cfg.max_items,
+            cfg.max_total_items,
             bbox,
         )
         .await
@@ -293,10 +303,7 @@ async fn search_assets(
     body: &serde_json::Value,
     asset_role: &str,
 ) -> Result<Vec<StacAsset>> {
-    let client = reqwest::Client::builder()
-        .user_agent("tileserver-rs/stac")
-        .build()
-        .map_err(|e| TileServerError::StacError(format!("failed to create HTTP client: {e}")))?;
+    let client = stac_client()?;
     let response = client
         .post(build_search_url(api_url))
         .json(body)
@@ -314,6 +321,34 @@ async fn search_assets(
         .await
         .map_err(|e| TileServerError::StacError(format!("failed to parse stac response: {e}")))?;
     extract_assets_from_item_collection(&body, asset_role)
+}
+
+/// Shared HTTP client for STAC searches.
+///
+/// Built once, on first use. Constructing a client per search forced a fresh
+/// TLS handshake on every tile, which the dynamic path paid for each time.
+///
+/// The `timeout` bounds a stuck upstream: without it a hung catalogue could
+/// hold a tile request open indefinitely. It is a whole-request timeout, so it
+/// covers connect, TLS and body read together.
+static STAC_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+
+/// Upper bound on a single STAC HTTP request.
+const STAC_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Get the process-wide STAC client, building it on first call.
+fn stac_client() -> Result<&'static reqwest::Client> {
+    if let Some(client) = STAC_CLIENT.get() {
+        return Ok(client);
+    }
+    let built = reqwest::Client::builder()
+        .user_agent("tileserver-rs/stac")
+        .timeout(STAC_REQUEST_TIMEOUT)
+        .build()
+        .map_err(|e| TileServerError::StacError(format!("failed to create HTTP client: {e}")))?;
+    // A concurrent first call may win the race; `get_or_init` keeps whichever
+    // lands first and drops the other. Both are equivalent.
+    Ok(STAC_CLIENT.get_or_init(|| built))
 }
 
 /// Build the STAC API search endpoint URL from a base API URL.
@@ -676,8 +711,31 @@ pub fn tile_to_wgs84_bbox(z: u8, x: u32, y: u32) -> [f64; 4] {
 
 /// Phase 2: search the STAC API for items intersecting a bbox.
 ///
-/// Same wire format as [`discover_assets`] but injects `bbox` and drops
-/// the `limit` if the caller wants unbounded results.
+/// Same wire format as [`discover_assets`] but injects `bbox` and paginates
+/// the result set.
+///
+/// # Why pagination matters
+///
+/// A STAC `/search` response is a **single page**: the API returns at most
+/// `limit` items plus a `links[rel="next"]` entry describing how to fetch the
+/// following page. Dense spatial-grid collections (e.g. many small per-tile
+/// COGs) routinely match far more items than one page holds — a low-zoom tile
+/// can intersect hundreds of them. Fetching only the first page renders a
+/// sparse scatter of footprints with transparent gaps that grow as the tile
+/// covers more items.
+///
+/// The `next` link is followed as the spec defines it: a link carrying a
+/// `body` is POSTed back (merged onto the original request when `merge` is
+/// `true`), otherwise its `href` is requested with the link's `method` (GET by
+/// default). Catalogues spell the cursor differently — Earth Search puts it at
+/// `body.next` — and none of that matters here, because the whole link is
+/// treated as the next request rather than inspected for a particular key.
+///
+/// This function therefore follows `next` links until either the collection
+/// is exhausted for this bbox or `max_total_items` is reached, whichever
+/// comes first. `max_items` is the **page size** (each request's `limit`);
+/// `max_total_items` bounds the total fetched so a single tile cannot spawn
+/// an unbounded number of remote COG opens.
 ///
 /// # Errors
 ///
@@ -687,9 +745,311 @@ pub async fn discover_assets_by_bbox(
     collection: &str,
     asset_role: &str,
     max_items: usize,
+    max_total_items: usize,
     bbox: [f64; 4],
 ) -> Result<Vec<StacAsset>> {
-    discover_assets(api_url, collection, asset_role, max_items, Some(bbox)).await
+    search_pages(
+        api_url,
+        collection,
+        asset_role,
+        max_items,
+        max_total_items,
+        bbox,
+        STAC_SEARCH_BUDGET,
+    )
+    .await
+}
+
+/// Upper bound on the time one bbox search may take, all pages included.
+///
+/// Each request has its own timeout ([`STAC_REQUEST_TIMEOUT`]), but a search
+/// that follows `next` links makes up to [`MAX_PAGES`] requests one after the
+/// other. Without a bound on the whole search, a slow catalogue could hold one
+/// tile for many minutes. When the budget runs out, the pages already fetched
+/// are used.
+const STAC_SEARCH_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// [`discover_assets_by_bbox`] with the time budget as a parameter.
+async fn search_pages(
+    api_url: &str,
+    collection: &str,
+    asset_role: &str,
+    max_items: usize,
+    max_total_items: usize,
+    bbox: [f64; 4],
+    budget: std::time::Duration,
+) -> Result<Vec<StacAsset>> {
+    let started = std::time::Instant::now();
+    let search_url = build_search_url(api_url);
+    let client = stac_client()?;
+
+    // Page size: at least 1, never more than the total cap.
+    let page_size = max_items.max(1).min(max_total_items.max(1));
+
+    // The body of the first request. It is also the base a `merge: true` next
+    // link is merged onto, and the body resent for POST `next` links that
+    // carry an href but no body of their own.
+    let initial_body = serde_json::json!({
+        "collections": [collection],
+        "bbox": bbox,
+        "limit": page_size
+    });
+
+    let mut assets: Vec<StacAsset> = Vec::new();
+    // `None` = first request; `Some(_)` = follow the previous `next` link.
+    let mut next: Option<NextPage> = None;
+    let mut pages = 0usize;
+    // Items the catalogue returned so far, before the asset-role filter.
+    let mut fetched = 0usize;
+    // Guards against a `next` link that points back at a request already made
+    // (some APIs echo an unchanged link). Any real cursor changes the payload.
+    let mut seen: Vec<String> = Vec::new();
+
+    loop {
+        // Hard stop, so a malformed catalogue cannot spin forever even when
+        // every page looks distinct.
+        if pages >= MAX_PAGES {
+            tracing::warn!(
+                pages,
+                "stac pagination hit the page limit; using partial result set"
+            );
+            break;
+        }
+
+        // The first request always runs. Later pages run only while the
+        // budget for the whole search has time left.
+        let remaining = budget.saturating_sub(started.elapsed());
+        if pages > 0 && remaining.is_zero() {
+            tracing::warn!(
+                pages,
+                budget_secs = budget.as_secs(),
+                "stac pagination ran out of time; using partial result set"
+            );
+            break;
+        }
+        let request_timeout = if pages == 0 {
+            STAC_REQUEST_TIMEOUT
+        } else {
+            remaining.min(STAC_REQUEST_TIMEOUT)
+        };
+
+        let request = match &next {
+            None => client.post(&search_url).json(&initial_body),
+            Some(NextPage::Body { href, body, merge }) => {
+                let payload = if *merge {
+                    merge_bodies(&initial_body, body)
+                } else {
+                    body.clone()
+                };
+                // Post where the link says to; fall back to the catalog's
+                // `/search` when it carries no href.
+                client
+                    .post(href.as_deref().unwrap_or(search_url.as_str()))
+                    .json(&payload)
+            }
+            Some(NextPage::Href { href, method }) => {
+                if *method == reqwest::Method::POST {
+                    // A POST `next` link with an href but no body still needs a
+                    // body: resend the search that produced it.
+                    client
+                        .request(method.clone(), href.as_str())
+                        .json(&initial_body)
+                } else {
+                    client.request(method.clone(), href.as_str())
+                }
+            }
+        }
+        .header(
+            reqwest::header::ACCEPT,
+            "application/geo+json, application/json",
+        )
+        .timeout(request_timeout);
+
+        let response = match request.send().await {
+            Ok(response) => response,
+            // Same rule as a bad status below: the first page is fatal, a
+            // later page keeps what the search already has.
+            Err(e) if pages > 0 => {
+                tracing::warn!(
+                    error = %e,
+                    pages,
+                    "stac pagination request failed; using partial result set"
+                );
+                break;
+            }
+            Err(e) => {
+                return Err(TileServerError::StacError(format!(
+                    "stac bbox search failed: {e}"
+                )));
+            }
+        };
+
+        if !response.status().is_success() {
+            // A failure on the FIRST page is fatal; a failure mid-pagination
+            // keeps what we already have rather than blanking the tile.
+            if pages == 0 {
+                return Err(TileServerError::StacError(format!(
+                    "stac api returned status {}",
+                    response.status()
+                )));
+            }
+            tracing::warn!(
+                status = %response.status(),
+                pages,
+                "stac pagination stopped early; using partial result set"
+            );
+            break;
+        }
+
+        let body: serde_json::Value = response.json().await.map_err(|e| {
+            TileServerError::StacError(format!("failed to parse stac response: {e}"))
+        })?;
+
+        let page_assets = extract_assets_from_item_collection(&body, asset_role)?;
+        // Compare the RAW feature count to the page size. Counting assets after
+        // the role filter makes a full page look short whenever some items lack
+        // the requested `asset_role`, which would stop paging early.
+        let raw_features = body
+            .get("features")
+            .and_then(|f| f.as_array())
+            .map_or(0, Vec::len);
+        assets.extend(page_assets);
+        pages += 1;
+        fetched += raw_features;
+
+        // Stop when the total cap is reached. The cap counts the items the
+        // catalogue returned, not the assets kept after the role filter. If it
+        // counted assets, a full page with one item that lacks the role would
+        // start a second request although `max_total_items` was never raised.
+        if fetched >= max_total_items {
+            assets.truncate(max_total_items);
+            break;
+        }
+        // A short page means the collection is exhausted for this bbox.
+        if raw_features < page_size {
+            break;
+        }
+
+        let Some(upcoming) = next_page_request(&body) else {
+            break;
+        };
+        // Refuse to repeat a request already sent: a `next` link that loops
+        // back to the same href or body would otherwise never terminate.
+        let signature = upcoming.signature();
+        if seen.contains(&signature) {
+            tracing::debug!(pages, "stac pagination repeated a request; stopping");
+            break;
+        }
+        seen.push(signature);
+        next = Some(upcoming);
+    }
+
+    Ok(assets)
+}
+
+/// Upper bound on pages followed per tile, so a misbehaving catalogue cannot
+/// keep one request alive indefinitely.
+const MAX_PAGES: usize = 32;
+
+/// How to fetch the page after the one just received.
+///
+/// The STAC API spec models continuation as a link: the client either POSTs the
+/// link's `body` (`merge: true` joins it onto the original request, `false`
+/// replaces it) or follows `href` with `method` (GET by default).
+#[derive(Debug)]
+enum NextPage {
+    /// POST this body, to the link's `href` when it has one, else the
+    /// catalog's `/search`. The spec says to use the link's `href`; the two
+    /// coincide on Earth Search but need not in general.
+    Body {
+        href: Option<String>,
+        body: serde_json::Value,
+        merge: bool,
+    },
+    /// Follow `href` with `method`.
+    Href {
+        href: String,
+        method: reqwest::Method,
+    },
+}
+
+impl NextPage {
+    /// Stable identity of the request this page would produce, used to detect
+    /// a `next` link that points back at a page already fetched.
+    fn signature(&self) -> String {
+        match self {
+            Self::Body { href, body, merge } => {
+                format!(
+                    "body:{merge}:{}:{}",
+                    href.as_deref().unwrap_or_default(),
+                    serde_json::to_string(body).unwrap_or_default()
+                )
+            }
+            Self::Href { href, method } => format!("href:{method}:{href}"),
+        }
+    }
+}
+
+/// Read the `next` link of a STAC response as a followable request.
+///
+/// Handles both shapes seen in the wild: a link carrying a `body` (Earth Search
+/// sends the whole next search with its cursor under `body.next`), and a link
+/// carrying only an `href` (and optionally a `method`) to follow.
+///
+/// Returns `None` when there is no `next` link, or when the link cannot be
+/// turned into a request — a bare href-less, body-less link would otherwise
+/// stop the loop only by accident.
+fn next_page_request(body: &serde_json::Value) -> Option<NextPage> {
+    let links = body.get("links")?.as_array()?;
+    let next = links
+        .iter()
+        .find(|l| l.get("rel").and_then(|r| r.as_str()) == Some("next"))?;
+
+    // Shape 1: the link carries the whole next request body.
+    if let Some(payload) = next.get("body").filter(|b| b.is_object()) {
+        return Some(NextPage::Body {
+            href: next
+                .get("href")
+                .and_then(|h| h.as_str())
+                .filter(|h| !h.is_empty())
+                .map(str::to_string),
+            body: payload.clone(),
+            merge: next
+                .get("merge")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+        });
+    }
+
+    // Shape 2: the link carries an href (and possibly a method) to follow.
+    let href = next.get("href").and_then(|h| h.as_str())?;
+    if href.is_empty() {
+        return None;
+    }
+    let method = next
+        .get("method")
+        .and_then(|m| m.as_str())
+        .and_then(|m| reqwest::Method::from_bytes(m.to_ascii_uppercase().as_bytes()).ok())
+        .unwrap_or(reqwest::Method::GET);
+    Some(NextPage::Href {
+        href: href.to_string(),
+        method,
+    })
+}
+
+/// Shallow-merge `overrides` onto `base`, returning a new object.
+///
+/// A STAC `next` link with `merge: true` means "keep the original request and
+/// change only what this body names". Top-level keys in `overrides` win; keys
+/// only in `base` are kept.
+fn merge_bodies(base: &serde_json::Value, overrides: &serde_json::Value) -> serde_json::Value {
+    let mut merged = base.clone();
+    if let (Some(target), Some(src)) = (merged.as_object_mut(), overrides.as_object()) {
+        for (k, v) in src {
+            target.insert(k.clone(), v.clone());
+        }
+    }
+    merged
 }
 
 // `to_gdal_cog_path` lives in the non-feature-gated `sources` module so that
@@ -749,6 +1109,10 @@ fn asset_cog_config(template: &SourceConfig, href: &str) -> SourceConfig {
         asset_role: template.asset_role.clone(),
         dynamic: false,
         max_items: template.max_items,
+        // Stays `None` when unset: this is a template that may itself be
+        // resolved later, so resolving `max_items` here would silently turn an
+        // opt-out into an opt-in.
+        max_total_items: template.max_total_items,
         stac_bbox: template.stac_bbox,
         mosaic_max_assets: template.mosaic_max_assets,
         pixel_selection: template.pixel_selection,
@@ -1978,9 +2342,15 @@ mod mock_api_tests {
 
     /// `/two/search` and `/one/search` answer with items, `/down/search`
     /// with a 500, `/odd/search` with JSON that is not an ItemCollection.
+    ///
+    /// `/pages/search` serves two pages linked by a POST-style `body.token`;
+    /// `/fail2/search` serves page one and then fails, to exercise the
+    /// partial-result path.
     async fn mock_api() -> (String, Requests) {
-        use axum::{Json, Router, http::StatusCode, routing::post};
+        use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
         let requests: Requests = Arc::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
         let log = |r: Requests| {
             move |Json(body): Json<serde_json::Value>| {
                 r.lock().unwrap().push(body);
@@ -1989,7 +2359,75 @@ mod mock_api_tests {
         };
         let two = requests.clone();
         let one = requests.clone();
+        let pages = requests.clone();
+        let fail2 = requests.clone();
+        // The mock advertises its OWN /search as the next link's href: the
+        // spec says a `body` link is POSTed to its href, so an external URL
+        // here would send the test's traffic off-host.
+        // One per `move` closure (a move closure captures the whole String).
+        // Each points at the route that mock actually serves: with the spec's
+        // `body`-link rule honoured, the link's href is POSTed verbatim.
+        let self_search_pages = format!("{base}/pages/search");
+        let self_search_fail2 = format!("{base}/fail2/search");
+        let mixed = requests.clone();
+        let slow = requests.clone();
+        let self_search_mixed = format!("{base}/mixed/search");
+        let self_search_slow = format!("{base}/slow/search");
+        let next_link = |href: &str| {
+            serde_json::json!([{
+                "rel": "next", "method": "POST", "merge": false, "href": href,
+                "body": { "collections": ["sentinel"], "bbox": [0.0, 0.0, 0.0, 0.0], "limit": 2, "next": "page2" }
+            }])
+        };
+        let mixed_links = next_link(&self_search_mixed);
+        let slow_links = next_link(&self_search_slow);
         let app = Router::new()
+            // A full page (2 of 2) where one item has no usable asset, plus a
+            // `next` link that a correct default search must not follow.
+            .route(
+                "/mixed/search",
+                post(move |body: Json<serde_json::Value>| {
+                    let r = mixed.clone();
+                    let links = mixed_links.clone();
+                    async move {
+                        r.lock().unwrap().push(body.0);
+                        let mut no_asset = item("b", 2.0);
+                        no_asset["assets"] = serde_json::json!({
+                            "thumbnail": { "href": "https://example.com/t.png", "type": "image/png", "roles": ["thumbnail"] }
+                        });
+                        Json(serde_json::json!({
+                            "type": "FeatureCollection",
+                            "features": [item("a", 1.0), no_asset],
+                            "links": links
+                        }))
+                    }
+                }),
+            )
+            // Page one answers at once. Page two answers after 400 ms.
+            .route(
+                "/slow/search",
+                post(move |body: Json<serde_json::Value>| {
+                    let r = slow.clone();
+                    let links = slow_links.clone();
+                    async move {
+                        let second = body.0.get("next").is_some();
+                        r.lock().unwrap().push(body.0);
+                        if second {
+                            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                            Json(serde_json::json!({
+                                "type": "FeatureCollection",
+                                "features": [item("c", 3.0), item("d", 4.0)]
+                            }))
+                        } else {
+                            Json(serde_json::json!({
+                                "type": "FeatureCollection",
+                                "features": [item("a", 1.0), item("b", 2.0)],
+                                "links": links
+                            }))
+                        }
+                    }
+                }),
+            )
             .route(
                 "/two/search",
                 post(move |body: Json<serde_json::Value>| {
@@ -2014,9 +2452,77 @@ mod mock_api_tests {
                 }),
             )
             .route("/down/search", post(|| async { StatusCode::INTERNAL_SERVER_ERROR }))
-            .route("/odd/search", post(|| async { Json(serde_json::json!({ "hello": 1 })) }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
+            .route("/odd/search", post(|| async { Json(serde_json::json!({ "hello": 1 })) }))
+            .route(
+                "/pages/search",
+                post(move |body: Json<serde_json::Value>| {
+                    let r = pages.clone();
+                    async move {
+                        r.lock().unwrap().push(body.0.clone());
+                        // Earth Search sends the whole next search in the link
+                        // body, with its cursor under `next` (not `token`).
+                        let cursor = body.0.get("next").and_then(|t| t.as_str());
+                        match cursor {
+                            // Page one advertises a `body.next` continuation.
+                            None => Json(serde_json::json!({
+                                "type": "FeatureCollection",
+                                "features": [item("a", 1.0), item("b", 2.0)],
+                                "links": [{
+                                    "rel": "next",
+                                    "method": "POST",
+                                    "merge": false,
+                                    "href": self_search_pages.clone(),
+                                    "body": {
+                                        "collections": ["sentinel"],
+                                        "bbox": [0.0, 0.0, 0.0, 0.0],
+                                        "limit": 2,
+                                        "next": "page2"
+                                    }
+                                }]
+                            })),
+                            // Page two is the last page: no `next` link.
+                            Some("page2") => Json(serde_json::json!({
+                                "type": "FeatureCollection",
+                                "features": [item("c", 3.0), item("d", 4.0)]
+                            })),
+                            Some(_) => Json(serde_json::json!({
+                                "type": "FeatureCollection",
+                                "features": []
+                            })),
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/fail2/search",
+                post(move |body: Json<serde_json::Value>| {
+                    let r = fail2.clone();
+                    async move {
+                        r.lock().unwrap().push(body.0.clone());
+                        if body.0.get("next").is_some() {
+                            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                        } else {
+                            Json(serde_json::json!({
+                                "type": "FeatureCollection",
+                                "features": [item("a", 1.0), item("b", 2.0)],
+                                "links": [{
+                                    "rel": "next",
+                                    "method": "POST",
+                                    "merge": false,
+                                    "href": self_search_fail2.clone(),
+                                    "body": {
+                                        "collections": ["sentinel"],
+                                        "bbox": [0.0, 0.0, 0.0, 0.0],
+                                        "limit": 2,
+                                        "next": "page2"
+                                    }
+                                }]
+                            }))
+                            .into_response()
+                        }
+                    }
+                }),
+            );
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (base, requests)
     }
@@ -2158,6 +2664,385 @@ mod mock_api_tests {
             err.to_string().contains("'collection' is required"),
             "{err}"
         );
+    }
+
+    // ---- `next` link parsing (dynamic STAC mosaic pagination) ----
+
+    /// Snapshots the `next` shape served by Earth Search
+    /// (`https://earth-search.aws.element84.com/v1`): the link body carries the
+    /// whole next search, with its cursor under `next` — not `token`.
+    fn earth_search_next_link(cursor: &str) -> serde_json::Value {
+        serde_json::json!({
+            "type": "FeatureCollection",
+            "features": [],
+            "links": [
+                {
+                    "rel": "next",
+                    "method": "POST",
+                    "merge": false,
+                    "href": "https://earth-search.aws.element84.com/v1/search",
+                    "body": {
+                        "collections": ["sentinel-2-l2a"],
+                        "bbox": [-122.5, 37.7, -122.3, 37.9],
+                        "limit": 25,
+                        "next": cursor
+                    }
+                },
+                { "rel": "root", "href": "https://earth-search.aws.element84.com/v1/" }
+            ]
+        })
+    }
+
+    #[test]
+    fn next_page_request_reads_earth_search_body_cursor() {
+        // The regression this PR exists for: the cursor key is `next`, so a
+        // reader that only looks for `body.token` stops after page one.
+        let body = earth_search_next_link("abc123");
+        match next_page_request(&body).expect("a body-carrying next link") {
+            NextPage::Body { body, merge, .. } => {
+                assert_eq!(body.get("next").and_then(|v| v.as_str()), Some("abc123"));
+                assert!(body.get("collections").is_some(), "whole request is resent");
+                assert!(!merge, "`merge: false` replaces the body");
+            }
+            other => panic!("expected a body next link, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn next_page_request_reads_merge_flag() {
+        let body = serde_json::json!({
+            "type": "FeatureCollection",
+            "features": [],
+            "links": [{
+                "rel": "next",
+                "method": "POST",
+                "merge": true,
+                "href": "https://stac.example.org/search",
+                "body": { "next": "cursor-2" }
+            }]
+        });
+        match next_page_request(&body).expect("a next link") {
+            NextPage::Body { merge, .. } => assert!(merge, "`merge: true` joins onto the original"),
+            other => panic!("expected a body next link, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn next_page_request_follows_bare_href_with_method() {
+        let body = serde_json::json!({
+            "type": "FeatureCollection",
+            "features": [],
+            "links": [{ "rel": "next", "method": "GET", "href": "https://stac.example.org/search?next=zzz" }]
+        });
+        match next_page_request(&body).expect("an href next link") {
+            NextPage::Href { href, method } => {
+                assert_eq!(href, "https://stac.example.org/search?next=zzz");
+                assert_eq!(method, reqwest::Method::GET);
+            }
+            other => panic!("expected an href next link, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn next_page_request_defaults_method_to_get() {
+        let body = serde_json::json!({
+            "type": "FeatureCollection",
+            "features": [],
+            "links": [{ "rel": "next", "href": "https://stac.example.org/search?next=zzz" }]
+        });
+        match next_page_request(&body).expect("an href next link") {
+            NextPage::Href { method, .. } => assert_eq!(method, reqwest::Method::GET),
+            other => panic!("expected an href next link, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn next_page_request_is_none_without_a_next_link() {
+        let body = serde_json::json!({
+            "type": "FeatureCollection",
+            "features": [],
+            "links": [{ "rel": "self", "href": "https://stac.example.org/search" }]
+        });
+        assert!(next_page_request(&body).is_none());
+    }
+
+    #[test]
+    fn next_page_request_is_none_when_links_are_absent() {
+        let body = serde_json::json!({ "type": "FeatureCollection", "features": [] });
+        assert!(next_page_request(&body).is_none());
+    }
+
+    #[test]
+    fn next_page_request_is_none_for_bodyless_hrefless_link() {
+        // Neither a body nor an href: nothing to follow, and returning
+        // something here would loop forever.
+        let body = serde_json::json!({
+            "type": "FeatureCollection",
+            "features": [],
+            "links": [{ "rel": "next" }]
+        });
+        assert!(next_page_request(&body).is_none());
+    }
+
+    #[test]
+    fn merge_bodies_keeps_base_keys_and_overrides_named_ones() {
+        let base = serde_json::json!({
+            "collections": ["c"], "bbox": [0, 0, 1, 1], "limit": 25
+        });
+        let overrides = serde_json::json!({ "next": "cursor-2" });
+        let merged = merge_bodies(&base, &overrides);
+        assert_eq!(merged["collections"], serde_json::json!(["c"]));
+        assert_eq!(merged["limit"], serde_json::json!(25));
+        assert_eq!(merged["next"], serde_json::json!("cursor-2"));
+
+        // A key present in both: the override wins.
+        let overrides = serde_json::json!({ "limit": 50 });
+        assert_eq!(
+            merge_bodies(&base, &overrides)["limit"],
+            serde_json::json!(50)
+        );
+    }
+
+    #[test]
+    fn test_source_config_max_total_items_defaults_and_overrides() {
+        use crate::config::{SourceConfig, SourceType};
+
+        // Omitted -> `None`, which resolves to `max_items` and therefore
+        // means exactly one request. Pagination is opt-in.
+        let toml = r#"
+id = "s"
+type = "stac"
+path = "https://stac.example.org"
+collection = "C"
+"#;
+        let cfg: SourceConfig = toml::from_str(toml).expect("parses");
+        assert_eq!(cfg.source_type, SourceType::Stac);
+        assert_eq!(cfg.max_total_items, None);
+
+        // Explicit override is honoured.
+        let toml = r#"
+id = "s"
+type = "stac"
+path = "https://stac.example.org"
+collection = "C"
+max_items = 20
+max_total_items = 200
+"#;
+        let cfg: SourceConfig = toml::from_str(toml).expect("parses");
+        assert_eq!(cfg.max_items, 20);
+        assert_eq!(cfg.max_total_items, Some(200));
+    }
+
+    /// A config that sets only `max_items` must make exactly ONE request.
+    ///
+    /// Regression: `max_total_items` defaulted to 64, so `max_items = 5` still
+    /// paged 13 times over a time-series collection and opened 64 assets
+    /// instead of 5 — ~9x slower per tile for identical output.
+    #[tokio::test]
+    async fn max_items_alone_sends_exactly_one_request() {
+        let (base, requests) = mock_api().await;
+        let api = format!("{base}/pages");
+        // `max_items = 2` and `/pages` returns exactly 2 features per page, so
+        // page one is FULL: the short-page stop cannot fire and only the total
+        // cap can end the loop. That is what makes this test discriminate — an
+        // earlier version used `max_items = 7`, which stopped on the short page
+        // and passed even with the old `64` default restored.
+        let toml = format!(
+            "id = \"s2\"\ntype = \"stac\"\npath = \"{api}\"\ncollection = \"sentinel\"\n\
+             asset_role = \"visual\"\nmax_items = 2\ndynamic = true\n"
+        );
+        let cfg: SourceConfig = toml::from_str(&toml).unwrap();
+        assert_eq!(cfg.max_total_items, None, "the cap must be left unset");
+        let source = StacSource::new(&cfg).await.unwrap();
+        // `new` performs its own discovery search; measure only the tile.
+        let before = requests.lock().unwrap().len();
+
+        let _ = source.get_tile(10, 163, 395).await;
+        let after = requests.lock().unwrap().len();
+        assert_eq!(
+            after - before,
+            1,
+            "max_items alone must mean one request, got {} for a single tile",
+            after - before
+        );
+    }
+
+    /// Raising `max_total_items` above `max_items` is the opt-in for paging.
+    #[tokio::test]
+    async fn explicit_max_total_items_opts_into_pagination() {
+        let (base, requests) = mock_api().await;
+        let api = format!("{base}/pages");
+        let toml = format!(
+            "id = \"s2\"\ntype = \"stac\"\npath = \"{api}\"\ncollection = \"sentinel\"\n\
+             asset_role = \"visual\"\nmax_items = 2\nmax_total_items = 64\n\
+             dynamic = true\n"
+        );
+        let cfg: SourceConfig = toml::from_str(&toml).unwrap();
+        assert_eq!(cfg.max_total_items, Some(64));
+        let source = StacSource::new(&cfg).await.unwrap();
+        let _ = source.get_tile(10, 163, 395).await;
+        assert!(
+            requests.lock().unwrap().len() > 1,
+            "an explicit cap above max_items must paginate"
+        );
+    }
+
+    // ---- Pagination loop -------------------------------------------------
+
+    #[tokio::test]
+    async fn pagination_follows_next_link_until_exhausted() {
+        let (base, requests) = mock_api().await;
+        let api = format!("{base}/pages");
+
+        let assets = discover_assets_by_bbox(&api, "sentinel", "visual", 2, 64, [0.0; 4])
+            .await
+            .unwrap();
+
+        // Page one (a, b) plus page two (c, d): a single-page search would
+        // have returned only the first two.
+        assert_eq!(assets.len(), 4);
+        let ids: Vec<&str> = assets.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, vec!["a", "b", "c", "d"]);
+
+        // Two requests, and the second carries the continuation cursor.
+        let sent = requests.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2, "one request per page");
+        assert!(
+            sent[0].get("next").is_none(),
+            "the first request must not send a cursor"
+        );
+        assert_eq!(sent[1]["next"], serde_json::json!("page2"));
+        assert_eq!(
+            sent[0]["limit"],
+            serde_json::json!(2),
+            "limit is the page size"
+        );
+    }
+
+    /// A full page where one item has no usable asset gives fewer assets
+    /// than `max_items`. The cap counts items, so the default search still
+    /// sends one request and does not follow the `next` link.
+    #[tokio::test]
+    async fn full_page_with_an_item_without_the_asset_sends_one_request() {
+        let (base, requests) = mock_api().await;
+        let api = format!("{base}/mixed");
+
+        let assets = discover_assets_by_bbox(&api, "sentinel", "visual", 2, 2, [0.0; 4])
+            .await
+            .unwrap();
+
+        let ids: Vec<&str> = assets.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["a"]);
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    /// With no time left after page one, the search does not request page
+    /// two and returns page one.
+    #[tokio::test]
+    async fn pagination_stops_when_the_time_budget_is_spent() {
+        let (base, requests) = mock_api().await;
+        let api = format!("{base}/slow");
+
+        let assets = search_pages(
+            &api,
+            "sentinel",
+            "visual",
+            2,
+            64,
+            [0.0; 4],
+            std::time::Duration::ZERO,
+        )
+        .await
+        .unwrap();
+
+        let ids: Vec<&str> = assets.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["a", "b"]);
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    /// A page that answers after the budget ends is abandoned: the request
+    /// is sent, times out, and the search returns page one.
+    #[tokio::test]
+    async fn a_page_slower_than_the_time_budget_is_abandoned() {
+        let (base, requests) = mock_api().await;
+        let api = format!("{base}/slow");
+
+        let started = std::time::Instant::now();
+        let assets = search_pages(
+            &api,
+            "sentinel",
+            "visual",
+            2,
+            64,
+            [0.0; 4],
+            std::time::Duration::from_millis(150),
+        )
+        .await
+        .unwrap();
+
+        let ids: Vec<&str> = assets.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["a", "b"]);
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(390),
+            "the search must not wait for the 400 ms page"
+        );
+    }
+
+    #[tokio::test]
+    async fn pagination_stops_at_max_total_items() {
+        let (base, requests) = mock_api().await;
+        let api = format!("{base}/pages");
+
+        // Page size 2, but the cap is 3: page two must be truncated.
+        let assets = discover_assets_by_bbox(&api, "sentinel", "visual", 2, 3, [0.0; 4])
+            .await
+            .unwrap();
+
+        assert_eq!(assets.len(), 3, "the total cap is honoured exactly");
+        assert_eq!(requests.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn pagination_keeps_partial_result_when_a_later_page_fails() {
+        let (base, requests) = mock_api().await;
+        let api = format!("{base}/fail2");
+
+        // Page two answers 500. A mid-pagination failure must keep page one
+        // rather than blanking the tile.
+        let assets = discover_assets_by_bbox(&api, "sentinel", "visual", 2, 64, [0.0; 4])
+            .await
+            .unwrap();
+
+        assert_eq!(assets.len(), 2, "page one survives a later failure");
+        assert_eq!(requests.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn pagination_first_page_failure_is_fatal() {
+        let (base, _) = mock_api().await;
+        let api = format!("{base}/down");
+
+        let err = discover_assets_by_bbox(&api, "sentinel", "visual", 2, 64, [0.0; 4])
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("status 500"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn pagination_sends_no_token_and_one_request_when_page_is_short() {
+        let (base, requests) = mock_api().await;
+        let api = format!("{base}/two");
+
+        // `/two` yields 2 items with page_size 7 and no `next` link, so the
+        // loop must stop after exactly one request.
+        let assets = discover_assets_by_bbox(&api, "sentinel", "visual", 7, 64, [0.0; 4])
+            .await
+            .unwrap();
+
+        assert_eq!(assets.len(), 2);
+        assert_eq!(requests.lock().unwrap().len(), 1);
     }
 
     // ---- zoom window enforcement on the dynamic path ----

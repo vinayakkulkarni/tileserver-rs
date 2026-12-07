@@ -976,8 +976,24 @@ pub struct SourceConfig {
     pub asset_role: String,
     #[serde(default)]
     pub dynamic: bool,
+    /// Page size for each STAC `/search` request (the `limit` sent on the wire).
     #[serde(default = "default_stac_max_items")]
     pub max_items: usize,
+    /// Upper bound on the TOTAL number of STAC items fetched per tile across
+    /// all pages. Unset (the default) means **exactly one request**: the cap
+    /// resolves to [`Self::max_items`], so a config that only sets `max_items`
+    /// behaves as it always has.
+    ///
+    /// Set it ABOVE `max_items` to opt into pagination. The dynamic path then
+    /// follows `links[rel="next"]` until the bbox is exhausted or this cap is
+    /// hit, so dense spatial-grid collections fill a tile completely instead of
+    /// rendering only the first page's footprints. That costs one sequential
+    /// request per page and one remote COG open per item, so it is opt-in
+    /// rather than the default: a time-series collection (Sentinel-2) matches
+    /// 64+ items for every tile z8-z14, which turned one request into thirteen
+    /// and made a tile ~9x slower.
+    #[serde(default)]
+    pub max_total_items: Option<usize>,
     /// Hard cap on how many STAC assets a SINGLE tile may composite into one
     /// mosaic. Distinct from `max_items`, which bounds how many items a tile
     /// *fetches*: this bounds how many of them are *opened and rendered* at
