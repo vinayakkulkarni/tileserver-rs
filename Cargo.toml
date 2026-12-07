@@ -33,17 +33,17 @@ futures          = "0.3.34"
 serde            = { version = "1.0.229", features = ["derive"] }
 serde_json       = "1.0.154"
 serde_yaml_ng    = "0.10.0"
-toml             = "1.2.1"
+toml             = "1.2.3"
 
 # Pattern matching (used by CORS origin glob/regex support)
 regex            = "1.13.2"
 
 # Error handling
 thiserror        = "2.0.21"
-anyhow           = "1.0.104"
+anyhow           = "1.0.105"
 
 # CLI
-clap             = { version = "4.6.9", features = ["derive", "env"] }
+clap             = { version = "4.6.10", features = ["derive", "env"] }
 
 # Logging / tracing
 tracing          = "0.1.44"
@@ -59,20 +59,25 @@ object_store     = { version = "0.14.2", default-features = false, features = ["
 # under `russh::keys` (the standalone russh-keys crate is deprecated/merged),
 # so we only need russh + russh-sftp. `ring` crypto provider is preferred over
 # `aws-lc-rs` for build-time predictability on Linux/macOS.
-russh            = { version = "0.65.2", default-features = false, features = ["ring"] }
-russh-sftp       = { version = "3.0.1", default-features = false }
+russh            = { version = "0.65.4", default-features = false, features = ["ring"] }
+russh-sftp       = { version = "4.0.0", default-features = false }
 geozero          = { version = "0.15.1", features = ["with-mvt", "with-geojson"] }
 flate2           = "1.1.11"
 brotli           = "9.1.3"
-zstd             = "0.14.4"
+zstd             = "0.14.5"
 prost            = "0.14.6"
 # CEL (Common Expression Language) per-feature vector tile filtering. Default
 # features off: only `regex` (for `matches()`); chrono and encoders are not needed.
-cel              = { version = "0.16.0", default-features = false, features = ["regex"] }
-geo-types        = "0.7.20"
+cel              = { version = "0.16.1", default-features = false, features = ["regex"] }
+geo-types        = "0.7.21"
 
 # MLT support — unblocked May 8 2026 by cql2 0.5.6 (geo 0.31 → 0.33). 0.9.1
 # renamed `TileLayer01` → `TileLayer`; transcode.rs callsites updated.
+#
+# Held at 0.22.x: mlt-core 0.23+ needs `earcut ^0.4.10`, but cql2 0.6.1 uses
+# geo 0.33 with default features, and geo 0.33 pins `earcut = "=0.4.5"`.
+# Cargo cannot pick one earcut for both. The fix is upstream: cql2 must move
+# to geo 0.34 (earcut ^0.4.11). Bump mlt-core as soon as a cql2 release does.
 mlt-core         = { version = "0.22.2" }
 
 # MBTiles / SQLite
@@ -91,7 +96,7 @@ rusqlite         = { version = "0.43.0", features = ["bundled-windows"] }
 reqwest          = { version = "0.13.5", default-features = false, features = ["rustls", "json", "stream"] }
 
 # Cryptography / hashing
-sha2             = "0.11.1"
+sha2             = "0.11.3"
 # Constant-time primitives (already a transitive dep via `rsa`; declared
 # explicitly here so `src/mcp/auth.rs` + `src/mcp/transport.rs` can use
 # `ConstantTimeEq` for bearer/PKCE comparisons without a sneaky version
@@ -114,7 +119,7 @@ async-trait      = "0.1.92"
 dotenvy          = "0.15.7"
 mime_guess       = "2.0.5"
 shellexpand      = { version = "3.1.2", default-features = false, features = ["base-0"] }
-url              = "2.5.8"
+url              = "2.5.9"
 urlencoding      = "2.1.3"
 
 # Embedded frontend (optional)
@@ -122,7 +127,7 @@ rust-embed       = { version = "8.14.0", features = ["axum"] }
 
 # OpenAPI / Scalar API Reference
 utoipa           = { version = "6.0.0", features = ["axum_extras"] }
-scalar_api_reference = { version = "0.2.29", features = ["axum"] }
+scalar_api_reference = { version = "0.2.34", features = ["axum"] }
 
 # OpenTelemetry — full 0.33 family, paired with `tracing-opentelemetry` 0.34
 # (the release line built against `opentelemetry ^0.33`).
@@ -131,7 +136,6 @@ scalar_api_reference = { version = "0.2.29", features = ["axum"] }
 opentelemetry    = "0.33.1"
 opentelemetry_sdk = { version = "0.33.1", features = ["rt-tokio"] }
 opentelemetry-otlp = { version = "0.33.1", features = ["grpc-tonic", "metrics", "logs"] }
-opentelemetry-semantic-conventions = "0.33.1"
 tracing-opentelemetry = "0.34.0"
 # Official `opentelemetry-prometheus` crate, un-deprecated and re-released
 # on 2026-05-08 by open-telemetry/opentelemetry-rust under OTel 0.32 family.
@@ -158,31 +162,21 @@ semver           = "1.0.28"
 moka             = { version = "0.12.16", features = ["future"] }
 
 # OGC API (optional, used with postgres)
-ogcapi-types     = { version = "0.3.0", features = ["features", "common"] }
 geojson          = "1.0.0"
 cql2             = "0.6.1"
 
 # GeoParquet (optional)
-parquet          = { version = "60.1.0", default-features = false, features = ["arrow", "zstd", "snap", "lz4", "async"] }
-arrow-array      = "60.1.0"
-arrow-schema     = "60.1.0"
-arrow-cast       = "60.1.0"
-# geo 0.33 unblocked May 8 2026 by cql2 0.5.6 (which finally shipped a
-# .crate with geo = "0.33.0" — earlier 0.5.4 / 0.5.5 release tags carried
-# stale snapshots that still pinned geo ^0.31; see developmentseed/cql2-rs#199).
-# Our own code has zero `use geo::…` imports — the workspace dep only
-# exists for the (unfinished) `geoparquet` feature and to satisfy
-# `mlt-core`'s transitive constraint.
-geo              = "0.33.1"
+parquet          = { version = "60.2.0", default-features = false, features = ["arrow", "zstd", "snap", "lz4", "async"] }
+arrow-array      = "60.2.0"
+arrow-schema     = "60.2.0"
+arrow-cast       = "60.2.0"
 
 # DuckDB (optional)
-duckdb           = { version = "1.20000.2", features = ["bundled"] }
+duckdb           = { version = "1.20001.0", features = ["bundled"] }
 
 # FFI
 libc             = "0.2.191"
-cc               = "1.11.3"
-cmake            = "0.1.58"
-pkg-config       = "0.3.34"
+cc               = "1.12.0"
 
 # Prebuilt download (build-dependencies for mbgl-sys prebuilt feature)
 ureq             = { version = "3.5.2", default-features = false, features = ["rustls"] }
