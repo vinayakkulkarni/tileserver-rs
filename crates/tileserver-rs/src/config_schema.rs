@@ -797,6 +797,14 @@ pub static CONFIG_SCHEMA: &[ConfigSectionSchema] = &[
                 enum_values: None,
             },
             ConfigFieldSchema {
+                key: "search_bbox_pad",
+                field_type: "f64",
+                default: Some("0"),
+                description: "Degrees (0 to 1) added to each side of the tile bbox for the per-tile search, for catalogs whose item footprints are smaller than their pixels (STAC sources only).",
+                optional: true,
+                enum_values: None,
+            },
+            ConfigFieldSchema {
                 key: "stac_bbox",
                 field_type: "f64[4]",
                 default: None,

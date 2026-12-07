@@ -1028,6 +1028,27 @@ pub struct SourceConfig {
     /// bound the fan-out.
     #[serde(default = "default_stac_mosaic_max_assets")]
     pub mosaic_max_assets: usize,
+
+    /// Degrees added to each side of the tile bbox for the per-tile STAC
+    /// search when `dynamic = true`. Defaults to `0` (no padding).
+    ///
+    /// A catalogue matches items by their declared footprint. Some providers
+    /// declare a footprint that is smaller than the pixels the COG holds.
+    /// Measured on `io-10m-annual-lulc` at the 48 N UTM band boundary
+    /// (2026-11-12): item `33T-2024` declares its north edge at lat 47.98783,
+    /// but its pixels reach 48.00009. A tile that starts at 47.9899 does not
+    /// match the item, and the strip the item covers renders transparent.
+    /// For such a source, set a pad a little larger than the gap (`0.02`).
+    ///
+    /// Only the search uses the padded box. Rendering uses the true tile, so
+    /// the pad cannot add pixels outside it. The cost is more candidates per
+    /// tile: for a collection of small footprints, a 0.02 pad at z16 searches
+    /// about 60 times the tile's area. Each candidate is one more COG to open,
+    /// and when more items match than `max_items`, items outside the tile can
+    /// take the place of items inside it. Set `mosaic_max_assets` together
+    /// with a pad to bound this.
+    #[serde(default)]
+    pub search_bbox_pad: f64,
     /// Optional WGS-84 bounding box `[west, south, east, north]` used to scope
     /// Phase 1 static discovery AND to override the merged item bounds exposed
     /// to clients. Essential when a global STAC collection would otherwise
@@ -1813,6 +1834,15 @@ impl Config {
                 anyhow::bail!("`[live].watch` names unknown source `{id}`");
             }
         }
+        for source in &self.sources {
+            let pad = source.search_bbox_pad;
+            if !pad.is_finite() || !(0.0..=1.0).contains(&pad) {
+                anyhow::bail!(
+                    "source `{}`: `search_bbox_pad` must be between 0 and 1 degree (got {pad})",
+                    source.id
+                );
+            }
+        }
         #[cfg(feature = "cel")]
         self.validate_filters()?;
         validate_extra_response_headers(self.server.extra_response_headers.as_ref())?;
@@ -2054,6 +2084,45 @@ mosaic_max_assets = 4
 "#;
         let config: Config = toml::from_str(toml).unwrap();
         assert_eq!(config.sources[0].mosaic_max_assets, 4);
+    }
+
+    fn pmtiles_source_with(extra: &str) -> Config {
+        toml::from_str(&format!(
+            "[[sources]]\nid = \"p\"\nname = \"p\"\npath = \"x.pmtiles\"\ntype = \"pmtiles\"\n{extra}\n"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn search_bbox_pad_defaults_to_zero_and_is_overridable() {
+        let config = pmtiles_source_with("");
+        assert_eq!(
+            config.sources[0].search_bbox_pad.to_bits(),
+            0.0_f64.to_bits()
+        );
+        config.validate().unwrap();
+
+        let config = pmtiles_source_with("search_bbox_pad = 0.02");
+        assert_eq!(
+            config.sources[0].search_bbox_pad.to_bits(),
+            0.02_f64.to_bits()
+        );
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn search_bbox_pad_outside_zero_to_one_degree_is_rejected() {
+        for bad in ["-0.01", "1.5", "nan", "inf"] {
+            let config = pmtiles_source_with(&format!("search_bbox_pad = {bad}"));
+            let err = config.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("source `p`: `search_bbox_pad`"),
+                "{bad}: {err}"
+            );
+        }
+        pmtiles_source_with("search_bbox_pad = 1.0")
+            .validate()
+            .unwrap();
     }
 
     #[test]

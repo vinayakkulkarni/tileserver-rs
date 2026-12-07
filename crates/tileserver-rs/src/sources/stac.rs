@@ -71,6 +71,8 @@ struct DynamicConfig {
     scope: SearchScope,
     /// Hard cap on assets opened and rendered per tile (0 = unlimited).
     mosaic_max_assets: usize,
+    /// Degrees added to each side of the tile bbox for the search (0 = none).
+    search_bbox_pad: f64,
     /// Base SourceConfig cloned into each ad-hoc [`CogSource`].
     template: SourceConfig,
 }
@@ -122,6 +124,7 @@ impl StacSource {
                     config.max_total_items.unwrap_or(max_items),
                 ),
                 mosaic_max_assets: config.mosaic_max_assets,
+                search_bbox_pad: config.search_bbox_pad,
                 template: config.clone(),
             })
         } else {
@@ -213,7 +216,11 @@ impl StacSource {
         }
 
         let bbox = tile_to_wgs84_bbox(z, x, y);
-        let found = match search_for_tile(search_cache::global(), &cfg.scope, bbox).await {
+        // Search a box that is `search_bbox_pad` degrees wider than the tile on
+        // each side. The pad is 0 unless the source sets it. Rendering and
+        // the mosaic cap below still use the true `bbox`.
+        let search_bbox = pad_search_bbox(bbox, cfg.search_bbox_pad);
+        let found = match search_for_tile(search_cache::global(), &cfg.scope, search_bbox).await {
             Ok(found) => found,
             Err(e) => {
                 tracing::warn!(error = %e, z, x, y, "STAC bbox search failed; returning empty tile");
@@ -222,7 +229,7 @@ impl StacSource {
         };
         // The search result is shared with other tiles, so this borrows from
         // it. No asset is cloned on this path.
-        let assets = found.assets_for(bbox);
+        let assets = found.assets_for(search_bbox);
 
         if assets.is_empty() {
             return Ok(None);
@@ -259,6 +266,23 @@ impl StacSource {
 
         composite_mosaic(&assets, &cfg.template, z, x, y).await
     }
+}
+
+/// Expand a search bbox by `pad` degrees on each side, clamped to valid
+/// WGS-84. A pad that is zero, negative or not finite changes nothing.
+///
+/// See [`SourceConfig::search_bbox_pad`] for when a source needs this.
+#[must_use]
+fn pad_search_bbox(bbox: [f64; 4], pad: f64) -> [f64; 4] {
+    if !pad.is_finite() || pad <= 0.0 {
+        return bbox;
+    }
+    [
+        (bbox[0] - pad).max(-180.0),
+        (bbox[1] - pad).max(-90.0),
+        (bbox[2] + pad).min(180.0),
+        (bbox[3] + pad).min(90.0),
+    ]
 }
 
 /// Discover COG assets from a STAC API catalog.
@@ -1240,6 +1264,7 @@ fn asset_cog_config(template: &SourceConfig, href: &str) -> SourceConfig {
         max_total_items: template.max_total_items,
         stac_bbox: template.stac_bbox,
         mosaic_max_assets: template.mosaic_max_assets,
+        search_bbox_pad: template.search_bbox_pad,
         pixel_selection: template.pixel_selection,
         tile_path_template: None,
         tms: false,
@@ -3062,6 +3087,101 @@ mod mock_api_tests {
         assert!(
             err.to_string().contains("'collection' is required"),
             "{err}"
+        );
+    }
+
+    // ---- search-bbox padding: under-reported provider footprints ----
+
+    #[test]
+    fn pad_bbox_expands_by_the_pad_on_every_side() {
+        let b = [11.9531, 47.9899, 12.3047, 48.2247];
+        let p = pad_search_bbox(b, 0.02);
+        for (got, want) in p.iter().zip([11.9331, 47.9699, 12.3247, 48.2447]) {
+            assert!((got - want).abs() < 1e-9, "{p:?}");
+        }
+    }
+
+    #[test]
+    fn pad_bbox_clamps_to_valid_wgs84() {
+        // A tile at the antimeridian or pole must not produce an out-of-range
+        // bbox that the STAC API would reject.
+        let p = pad_search_bbox([-180.0, -90.0, 180.0, 90.0], 0.02);
+        assert_eq!(p, [-180.0, -90.0, 180.0, 90.0]);
+    }
+
+    #[test]
+    fn pad_bbox_never_shrinks_and_stays_ordered() {
+        // Padding may only widen the search: if it ever inverted west/east or
+        // south/north the API would return nothing and the tile would go blank.
+        let b = [0.0, 0.0, 0.001, 0.001];
+        let p = pad_search_bbox(b, 0.02);
+        assert!(p[0] <= b[0] && p[1] <= b[1]);
+        assert!(p[2] >= b[2] && p[3] >= b[3]);
+        assert!(p[0] < p[2] && p[1] < p[3]);
+    }
+
+    #[test]
+    fn pad_bbox_of_zero_or_less_changes_nothing() {
+        let b = [11.9531, 47.9899, 12.3047, 48.2247];
+        for pad in [0.0, -0.02, f64::NAN, f64::INFINITY] {
+            assert_eq!(pad_search_bbox(b, pad), b, "pad {pad}");
+        }
+    }
+
+    /// Without `search_bbox_pad`, the search uses the tile's own bbox, as it
+    /// did before the pad existed.
+    #[tokio::test]
+    async fn dynamic_tile_searches_its_own_bbox_by_default() {
+        let (base, requests) = mock_api().await;
+        let source = StacSource::new(&config(&format!("{base}/one"), true))
+            .await
+            .unwrap();
+        requests.lock().unwrap().clear();
+
+        let _ = source.get_tile(10, 544, 352).await;
+
+        let sent = requests.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(
+            sent["bbox"],
+            serde_json::json!(tile_to_wgs84_bbox(10, 544, 352))
+        );
+    }
+
+    #[tokio::test]
+    async fn dynamic_tile_searches_with_a_padded_bbox() {
+        // The regression: an exact-bbox search drops a contributor whose
+        // DECLARED footprint stops just short of the tile edge, leaving a
+        // full-width transparent band. Assert the request carries the padded
+        // bbox, not the raw tile bbox.
+        let (base, requests) = mock_api().await;
+        let mut padded = config(&format!("{base}/one"), true);
+        padded.search_bbox_pad = 0.02;
+        let source = StacSource::new(&padded).await.unwrap();
+        requests.lock().unwrap().clear();
+
+        let _ = source.get_tile(10, 544, 352).await;
+
+        let sent = requests
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("the dynamic path issues a /search");
+        let bbox: Vec<f64> = sent["bbox"]
+            .as_array()
+            .expect("bbox present")
+            .iter()
+            .map(|v| v.as_f64().unwrap())
+            .collect();
+
+        let true_bbox = tile_to_wgs84_bbox(10, 544, 352);
+        assert!(
+            bbox[0] < true_bbox[0] && bbox[1] < true_bbox[1],
+            "search bbox must extend west and south of the tile: {bbox:?} vs {true_bbox:?}"
+        );
+        assert!(
+            bbox[2] > true_bbox[2] && bbox[3] > true_bbox[3],
+            "search bbox must extend east and north of the tile: {bbox:?} vs {true_bbox:?}"
         );
     }
 

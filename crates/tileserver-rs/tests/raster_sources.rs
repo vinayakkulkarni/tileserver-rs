@@ -493,6 +493,7 @@ mod error_handling {
             max_items: 500,
             max_total_items: None,
             mosaic_max_assets: 8,
+            search_bbox_pad: 0.0,
             stac_bbox: None,
             pixel_selection: tileserver_rs::config::PixelSelectionMethod::First,
             tile_path_template: None,
