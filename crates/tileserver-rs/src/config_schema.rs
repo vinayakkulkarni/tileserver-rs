@@ -813,6 +813,14 @@ pub static CONFIG_SCHEMA: &[ConfigSectionSchema] = &[
                 enum_values: None,
             },
             ConfigFieldSchema {
+                key: "mosaic_seam_fill",
+                field_type: "bool",
+                default: Some("false"),
+                description: "Fill 1 to 3 pixel seams between mosaic assets on rotated grids by copying a neighbour's value. It also grows every real data edge by one pixel (STAC sources only).",
+                optional: true,
+                enum_values: None,
+            },
+            ConfigFieldSchema {
                 key: "stac_bbox",
                 field_type: "f64[4]",
                 default: None,

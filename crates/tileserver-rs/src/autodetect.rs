@@ -162,6 +162,7 @@ fn auto_source_config(id: String, source_type: SourceType, path: &Path) -> Sourc
         max_total_items: None,
         mosaic_max_assets: 8,
         search_bbox_pad: 0.0,
+        mosaic_seam_fill: false,
         stac_bbox: None,
         datetime: None,
         pixel_selection: crate::config::PixelSelectionMethod::First,

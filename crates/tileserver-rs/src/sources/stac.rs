@@ -1549,6 +1549,7 @@ fn asset_cog_config(template: &SourceConfig, href: &str) -> SourceConfig {
         datetime: template.datetime.clone(),
         mosaic_max_assets: template.mosaic_max_assets,
         search_bbox_pad: template.search_bbox_pad,
+        mosaic_seam_fill: template.mosaic_seam_fill,
         pixel_selection: template.pixel_selection,
         tile_path_template: None,
         tms: false,
@@ -1685,7 +1686,8 @@ async fn composite_mosaic(
 
     // Decode, composite and encode are CPU work: keep them off the runtime.
     let method = mosaic::build(template.pixel_selection);
-    let png = tokio::task::spawn_blocking(move || composite_rendered(method, rendered))
+    let seam_fill = template.mosaic_seam_fill;
+    let png = tokio::task::spawn_blocking(move || composite_rendered(method, rendered, seam_fill))
         .await
         .map_err(|e| TileServerError::StacError(format!("mosaic task failed: {e}")))??;
     let Some(png) = png else {
@@ -1700,14 +1702,26 @@ async fn composite_mosaic(
 }
 
 /// Feed rendered asset tiles (priority order) into `method` and encode the
-/// result as PNG. `None` when no tile decoded.
+/// result as PNG. `None` when no tile decoded, or when the composite has no
+/// visible pixel.
+///
+/// `seam_fill` runs the two seam passes on the composite. See
+/// [`SourceConfig::mosaic_seam_fill`].
 fn composite_rendered(
     mut method: Box<dyn crate::raster::mosaic::MosaicMethod>,
     rendered: Vec<(String, bytes::Bytes)>,
+    seam_fill: bool,
 ) -> Result<Option<Vec<u8>>> {
+    // One layer at a time, in priority order.
+    //
+    // Streaming (rather than decoding every layer first) is what keeps peak
+    // memory flat: each 256x256 RGBA f32 layer is ~1 MiB, and `first` can stop
+    // as soon as the canvas is fully opaque. Decoding up front made memory grow
+    // with the asset count (~100 MiB at 64 assets, from 34 MiB) and cost ~50%
+    // more time, because the early exit no longer saved any decode work.
     for (asset_id, data) in rendered {
         let raster = match crate::raster::decode::from_bytes(&data) {
-            Ok(r) => r,
+            Ok(raster) => raster,
             Err(e) => {
                 tracing::warn!(asset_id = %asset_id, error = %e, "mosaic: failed to decode");
                 continue;
@@ -1718,7 +1732,7 @@ fn composite_rendered(
             break;
         }
     }
-    let Some(finalised) = method.finalize() else {
+    let Some(mut finalised) = method.finalize() else {
         return Ok(None);
     };
     // A fully-transparent composite means every contributor rendered blank
@@ -1729,6 +1743,44 @@ fn composite_rendered(
     if finalised.is_fully_masked() {
         tracing::debug!("mosaic composited to a fully-transparent tile; treating as no-tile");
         return Ok(None);
+    }
+
+    // Optional seam fill (`mosaic_seam_fill`), once, on the composite. It is
+    // off by default: it copies a neighbour's value into a pixel that no
+    // asset covers, so it also grows every real data edge by one pixel.
+    if seam_fill {
+        // A rotated-grid COG (a UTM supercell) marks the fractional-pixel coverage
+        // at its footprint edge as nodata. Two neighbours meeting at a zone
+        // boundary do so on nearly the same output column with opposite sub-pixel
+        // phase, so their union leaves a 1-3 px transparent slot neither fills.
+        // Measured 2026-11-27: the slot's ground width shrinks 16x with zoom while
+        // its pixel width stays ~3 px, which is why this is a pixel-domain repair
+        // and not a data gap.
+        //
+        // Running it here rather than per asset is equivalent and strictly
+        // cheaper. The composite's opacity mask IS the union mask — a pixel is
+        // opaque exactly when some asset painted it — so "fill only ground no
+        // asset covers" needs no precomputed union: every masked pixel here is
+        // uncovered ground by definition. A copied value therefore still cannot
+        // replace another neighbour's real data (which under `first` it would
+        // otherwise beat).
+        //
+        // Order matters: grow first, then seal. A 2 px slot is closed by one pixel
+        // of growth from each side; a 3 px slot leaves a single masked column that
+        // `close_holes_1px` then bridges, since it has opaque pixels on both sides.
+        // Reversing the two would test `close` against the ungrown mask, where a
+        // multi-pixel slot has no 1-px hole to find.
+        let repaired = crate::raster::mosaic::dilate_uncovered_into(&mut finalised);
+        if repaired > 0 {
+            tracing::debug!(pixels = repaired, "mosaic: filled uncovered seam pixels");
+        }
+        // Safety net: seal any 1-px hole that survived the growth pass. A 1-px
+        // morphological close cannot bridge anything wider, so a void wider
+        // than one pixel stays open.
+        let sealed = crate::raster::mosaic::close_holes_1px(&mut finalised);
+        if sealed > 0 {
+            tracing::debug!(pixels = sealed, "mosaic: closed 1px seam holes");
+        }
     }
     let png = crate::raster::encode::to_png(&finalised)
         .map_err(|e| TileServerError::StacError(format!("mosaic png encode failed: {e}")))?;
@@ -1782,7 +1834,7 @@ mod tests {
             ),
             ("ok".to_string(), png_2x2([10, 20, 30, 255])),
         ];
-        let png = composite_rendered(method, rendered)
+        let png = composite_rendered(method, rendered, false)
             .unwrap()
             .expect("the decodable asset is composited");
         let img = image::load_from_memory(&png).unwrap().to_rgba8();
@@ -1790,13 +1842,150 @@ mod tests {
         assert_eq!(img.get_pixel(0, 0).0, [10, 20, 30, 255]);
     }
 
+    /// Build a PNG from a per-pixel opacity map: `#` is opaque in `rgb`,
+    /// `.` is fully transparent (alpha 0, which decodes to a masked pixel).
+    fn png_from_rows(rows: &[&str], rgb: [u8; 3]) -> bytes::Bytes {
+        let h = rows.len() as u32;
+        let w = rows[0].len() as u32;
+        let mut img = image::RgbaImage::new(w, h);
+        for (y, row) in rows.iter().enumerate() {
+            for (x, ch) in row.chars().enumerate() {
+                let px = if ch == '#' {
+                    image::Rgba([rgb[0], rgb[1], rgb[2], 255])
+                } else {
+                    image::Rgba([0, 0, 0, 0])
+                };
+                img.put_pixel(x as u32, y as u32, px);
+            }
+        }
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+        bytes::Bytes::from(out.into_inner())
+    }
+
+    /// The review's first behaviour point, end to end: under `first`, asset A's
+    /// *copied* edge pixel must never beat asset B's *real* pixel.
+    ///
+    /// A is highest priority and covers columns 0..=1; B covers 2..=3. The
+    /// union is fully opaque, so **no** dilation may happen, and column 2 must
+    /// stay green (B's real data) rather than become red (A's dilated copy).
+    ///
+    /// Without the composite-aware guard this test fails: A's masked column 2
+    /// has an opaque inward neighbour at column 1, so A would dilate into it,
+    /// go opaque there, and `first` would punch red over B's real pixel.
+    #[test]
+    fn composite_rendered_first_keeps_neighbours_real_pixel_in_overlap() {
+        let method = crate::raster::mosaic::build(crate::config::PixelSelectionMethod::First);
+        let rendered = vec![
+            (
+                "a".to_string(),
+                png_from_rows(&["##..", "##.."], [255, 0, 0]),
+            ),
+            (
+                "b".to_string(),
+                png_from_rows(&["..##", "..##"], [0, 255, 0]),
+            ),
+        ];
+        let png = composite_rendered(method, rendered, true)
+            .unwrap()
+            .expect("composite produced a tile");
+        let img = image::load_from_memory(&png).unwrap().to_rgba8();
+
+        let px = |x: u32| img.get_pixel(x, 0).0;
+        assert_eq!(
+            px(0),
+            [255, 0, 0, 255],
+            "A wins the ground it really covers"
+        );
+        assert_eq!(px(1), [255, 0, 0, 255]);
+        // Column 2 is A's masked edge AND B's real ground: the one place a
+        // naive dilation of A would punch red over green.
+        assert_eq!(
+            px(2),
+            [0, 255, 0, 255],
+            "B's REAL pixel must survive; a dilated copy from A must not replace it"
+        );
+        assert_eq!(px(3), [0, 255, 0, 255]);
+        assert!(
+            img.pixels().all(|p| p.0[3] != 0),
+            "the two assets together cover every column"
+        );
+    }
+
+    /// The seam repair still works: where NO asset covers a 1-px slot, each
+    /// neighbour may grow into it and the composite comes out fully opaque.
+    /// (The slot is 2 px before dilation; a 1-px close alone would not seal it.)
+    #[test]
+    fn composite_rendered_still_closes_a_seam_no_asset_covers() {
+        let method = crate::raster::mosaic::build(crate::config::PixelSelectionMethod::First);
+        let rendered = vec![
+            (
+                "left".to_string(),
+                png_from_rows(&["###.....", "###....."], [255, 0, 0]),
+            ),
+            (
+                "right".to_string(),
+                png_from_rows(&[".....###", ".....###"], [0, 255, 0]),
+            ),
+        ];
+        let png = composite_rendered(method, rendered, true)
+            .unwrap()
+            .expect("composite produced a tile");
+        let img = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert!(
+            img.pixels().all(|p| p.0[3] == 255),
+            "the uncovered 2 px slot is closed by one pixel of growth from each side"
+        );
+    }
+
+    /// Without `mosaic_seam_fill`, the composite is exactly the union of the
+    /// assets: a slot that no asset covers stays transparent, and no pixel
+    /// gets a copied value.
+    #[test]
+    fn composite_rendered_leaves_an_uncovered_slot_alone_by_default() {
+        let method = crate::raster::mosaic::build(crate::config::PixelSelectionMethod::First);
+        let rendered = vec![
+            (
+                "left".to_string(),
+                png_from_rows(&["###.....", "###....."], [255, 0, 0]),
+            ),
+            (
+                "right".to_string(),
+                png_from_rows(&[".....###", ".....###"], [0, 255, 0]),
+            ),
+        ];
+        let png = composite_rendered(method, rendered, false)
+            .unwrap()
+            .expect("composite produced a tile");
+        let img = image::load_from_memory(&png).unwrap().to_rgba8();
+        for y in 0..2 {
+            let row: Vec<[u8; 4]> = (0..8).map(|x| img.get_pixel(x, y).0).collect();
+            let red = [255, 0, 0, 255];
+            let green = [0, 255, 0, 255];
+            let clear = [0, 0, 0, 0];
+            assert_eq!(
+                row,
+                [red, red, red, clear, clear, green, green, green],
+                "row {y}"
+            );
+        }
+    }
+
     #[test]
     fn composite_rendered_returns_none_when_nothing_decodes() {
         let method = crate::raster::mosaic::build(crate::config::PixelSelectionMethod::First);
         let rendered = vec![("broken".to_string(), bytes::Bytes::from_static(b"nope"))];
-        assert!(composite_rendered(method, rendered).unwrap().is_none());
+        assert!(
+            composite_rendered(method, rendered, false)
+                .unwrap()
+                .is_none()
+        );
         let method = crate::raster::mosaic::build(crate::config::PixelSelectionMethod::First);
-        assert!(composite_rendered(method, Vec::new()).unwrap().is_none());
+        assert!(
+            composite_rendered(method, Vec::new(), false)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -1810,7 +1999,9 @@ mod tests {
             ("b".to_string(), png_2x2([0, 0, 0, 0])),
         ];
         assert!(
-            composite_rendered(method, rendered).unwrap().is_none(),
+            composite_rendered(method, rendered, false)
+                .unwrap()
+                .is_none(),
             "a fully-transparent composite must not become a served tile"
         );
     }
@@ -1822,7 +2013,9 @@ mod tests {
         let method = crate::raster::mosaic::build(crate::config::PixelSelectionMethod::First);
         let rendered = vec![("a".to_string(), png_2x2([10, 20, 30, 255]))];
         assert!(
-            composite_rendered(method, rendered).unwrap().is_some(),
+            composite_rendered(method, rendered, false)
+                .unwrap()
+                .is_some(),
             "a partially opaque tile must still be served"
         );
     }

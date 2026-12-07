@@ -1182,6 +1182,27 @@ pub struct SourceConfig {
     /// with a pad to bound this.
     #[serde(default)]
     pub search_bbox_pad: f64,
+
+    /// Fill sub-pixel seams between the assets of a STAC mosaic when
+    /// `dynamic = true`. Defaults to `false`.
+    ///
+    /// Two COGs on rotated grids (UTM supercells that meet at a zone
+    /// boundary) each mark the partly covered pixels at their edge as nodata.
+    /// The union can leave a transparent slot 1 to 3 pixels wide that neither
+    /// asset fills, at every zoom. With this key on, the composite gets two
+    /// passes: each pixel that no asset covers and that touches a covered
+    /// pixel takes that neighbour's value, and then holes one pixel wide are
+    /// closed. A value is copied, never blended, so a class id stays a class
+    /// id.
+    ///
+    /// The fill cannot tell a seam from a real edge. It is off by default
+    /// because it grows every data edge (a coastline, a swath edge, a cloud
+    /// hole) by one pixel and closes real one-pixel holes. That is invisible
+    /// in imagery, but it writes a class or a height where the source has
+    /// none. It also costs two more passes over every mosaic tile. Turn it on
+    /// for a source that shows seams.
+    #[serde(default)]
+    pub mosaic_seam_fill: bool,
     /// Optional WGS-84 bounding box `[west, south, east, north]` used to scope
     /// Phase 1 static discovery AND to override the merged item bounds exposed
     /// to clients. Essential when a global STAC collection would otherwise
@@ -2271,6 +2292,12 @@ mosaic_max_assets = 4
             0.02_f64.to_bits()
         );
         config.validate().unwrap();
+    }
+
+    #[test]
+    fn mosaic_seam_fill_defaults_to_off_and_is_overridable() {
+        assert!(!pmtiles_source_with("").sources[0].mosaic_seam_fill);
+        assert!(pmtiles_source_with("mosaic_seam_fill = true").sources[0].mosaic_seam_fill);
     }
 
     #[test]
