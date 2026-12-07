@@ -29,8 +29,9 @@
 //! it. That is only correct when the cell result is complete
 //! ([`SearchOutcome::complete`]): a result that the item limit cut off can miss
 //! the items one tile needs. For such a source the caller searches the exact
-//! tile bbox instead, and [`SearchCache::mark_cells_truncated`] makes later
-//! tiles skip the cell search for a while.
+//! tile bbox instead. The cache remembers for a while what the cell searches
+//! of each source showed ([`SearchCache::cells_are_complete`]), so a source
+//! whose cells are always cut off does not pay for cell searches.
 //!
 //! The cache is process-global and bounded by entry count and TTL. It holds
 //! only the discovered asset list (stable metadata), never tile pixels, and a
@@ -66,16 +67,17 @@ const DEFAULT_TTL_SECONDS: u64 = 10;
 /// tile cache — each entry is a handful of asset metadata records.
 const DEFAULT_MAX_ENTRIES: u64 = 512;
 
-/// How long a source stays marked as "cell searches come back cut off".
+/// How long the cache remembers whether a source's cell searches are
+/// complete.
 ///
-/// A cut-off cell search is wasted work: the tile then needs an exact search
-/// as well. The mark makes later tiles skip the cell search, so a source whose
-/// cells always hold more items than its limit (an unpinned time series) pays
-/// one extra search per this period, not one per cell.
-const TRUNCATED_MARK_SECONDS: u64 = 300;
+/// A cut-off cell search is wasted work, because the tile then needs an exact
+/// search as well. While the cache knows that a source's cells are cut off (an
+/// unpinned time series holds more items per cell than any limit), its tiles
+/// skip the cell search. After this period the source is checked again.
+const CELL_STATE_SECONDS: u64 = 300;
 
-/// Upper bound on marked sources. One entry per distinct source query.
-const TRUNCATED_MARK_MAX_ENTRIES: u64 = 256;
+/// Upper bound on remembered sources. One entry per distinct source query.
+const CELL_STATE_MAX_ENTRIES: u64 = 256;
 
 /// Size of the grid cell that small tiles share one search for, in degrees.
 ///
@@ -256,8 +258,8 @@ fn bits(v: f64) -> u64 {
 #[derive(Clone)]
 pub struct SearchCache {
     searches: Cache<SearchKey, Arc<SearchOutcome>>,
-    /// Sources whose cell searches come back cut off.
-    truncated: Cache<SearchScope, ()>,
+    /// Per source: whether its last cell search was complete.
+    cells: Cache<SearchScope, bool>,
 }
 
 static GLOBAL: OnceLock<SearchCache> = OnceLock::new();
@@ -284,9 +286,9 @@ impl SearchCache {
                 .max_capacity(max_entries)
                 .time_to_live(ttl)
                 .build(),
-            truncated: Cache::builder()
-                .max_capacity(TRUNCATED_MARK_MAX_ENTRIES)
-                .time_to_live(Duration::from_secs(TRUNCATED_MARK_SECONDS))
+            cells: Cache::builder()
+                .max_capacity(CELL_STATE_MAX_ENTRIES)
+                .time_to_live(Duration::from_secs(CELL_STATE_SECONDS))
                 .build(),
         }
     }
@@ -320,15 +322,21 @@ impl SearchCache {
             .await
     }
 
-    /// Whether a recent cell search of this source came back cut off.
-    #[must_use]
-    pub fn cells_are_truncated(&self, scope: &SearchScope) -> bool {
-        self.truncated.contains_key(scope)
+    /// What the cell searches of this source showed: `Some(true)` when the
+    /// last one was complete, `Some(false)` when it was cut off, and `None`
+    /// when no cell search finished in the last few minutes.
+    pub async fn cells_are_complete(&self, scope: &SearchScope) -> Option<bool> {
+        self.cells.get(scope).await
     }
 
-    /// Record that a cell search of this source came back cut off.
-    pub async fn mark_cells_truncated(&self, scope: &SearchScope) {
-        self.truncated.insert(scope.clone(), ()).await;
+    /// Record whether a cell search of this source was complete.
+    ///
+    /// An unchanged value is not written again, so the entry expires a fixed
+    /// time after it was first seen and the source is then checked afresh.
+    pub async fn record_cell_search(&self, scope: &SearchScope, complete: bool) {
+        if self.cells.get(scope).await != Some(complete) {
+            self.cells.insert(scope.clone(), complete).await;
+        }
     }
 
     /// Number of cached searches. Test helper.
@@ -346,14 +354,14 @@ impl SearchCache {
     /// Remove every entry, so tests do not observe each other. Test helper.
     pub fn clear(&self) {
         self.searches.invalidate_all();
-        self.truncated.invalidate_all();
+        self.cells.invalidate_all();
     }
 
     /// Let moka finish outstanding bookkeeping (eviction, insertion). Test
     /// helper: `entry_count` is an estimate until pending tasks run.
     pub async fn settle(&self) {
         self.searches.run_pending_tasks().await;
-        self.truncated.run_pending_tasks().await;
+        self.cells.run_pending_tasks().await;
     }
 }
 
@@ -661,15 +669,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn truncated_mark_is_per_source() {
+    async fn cell_state_is_per_source_and_can_change() {
         let cache = SearchCache::new(Duration::from_secs(10), 64);
         let dense = scope("dense");
         let sparse = scope("sparse");
-        assert!(!cache.cells_are_truncated(&dense));
+        assert_eq!(cache.cells_are_complete(&dense).await, None);
 
-        cache.mark_cells_truncated(&dense).await;
+        cache.record_cell_search(&dense, false).await;
+        cache.record_cell_search(&sparse, true).await;
+        assert_eq!(cache.cells_are_complete(&dense).await, Some(false));
+        assert_eq!(cache.cells_are_complete(&sparse).await, Some(true));
 
-        assert!(cache.cells_are_truncated(&dense));
-        assert!(!cache.cells_are_truncated(&sparse));
+        cache.record_cell_search(&sparse, false).await;
+        assert_eq!(cache.cells_are_complete(&sparse).await, Some(false));
     }
 }

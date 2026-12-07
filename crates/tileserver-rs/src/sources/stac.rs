@@ -802,17 +802,22 @@ impl TileSearch {
 
 /// Find the catalogue items for one tile, sharing searches between tiles.
 ///
-/// A tile smaller than one grid cell searches the whole cell, so its
-/// neighbours in that cell reuse the result and a viewport of small tiles
-/// costs a few upstream requests, not one per tile. The cell result is used
-/// only when it is complete. A result that the item limit cut off can miss
-/// the items this tile needs, so the tile then searches its exact bbox, which
-/// is what happens without the cache, and the source is marked so that later
-/// tiles skip the cell search for a while.
+/// A tile at least one grid cell wide searches its exact bbox. A smaller tile
+/// shares a cell with its neighbours, and what happens depends on what the
+/// cache knows about the source's cells:
 ///
-/// A tile at least one cell wide searches its exact bbox. Either way the
-/// search goes through `cache`, so concurrent requests for one box send one
-/// upstream request.
+/// - **Complete**: the tile searches the whole cell. Its neighbours reuse the
+///   result, so a viewport of small tiles costs a few upstream requests, not
+///   one per tile. Each tile keeps the assets that touch it.
+/// - **Cut off**: a cell result that the item limit cut off can miss the items
+///   a tile needs, so the tile searches its exact bbox, as it does without
+///   the cache.
+/// - **Not known**: the tile searches its exact bbox and does not wait for
+///   anything else. A cell search runs in the background to find out which of
+///   the two cases the source is.
+///
+/// If a source that was complete returns a cut-off cell, that one tile makes
+/// a second search for its exact bbox and the source changes to cut off.
 ///
 /// A tile never gets fewer assets this way than from a search of its own
 /// bbox. It can get more: the cell result is filtered by each asset's bbox,
@@ -822,17 +827,40 @@ async fn search_for_tile(
     scope: &SearchScope,
     bbox: [f64; 4],
 ) -> std::result::Result<TileSearch, Arc<TileServerError>> {
-    if search_cache::shares_a_grid_cell(bbox) && !cache.cells_are_truncated(scope) {
-        let cell = search_cache::grid_aligned_bbox(bbox);
-        let outcome = cached_search(cache, scope, cell).await?;
-        if outcome.complete {
-            return Ok(TileSearch {
-                outcome,
-                covers_cell: true,
+    if !search_cache::shares_a_grid_cell(bbox) {
+        return exact_search(cache, scope, bbox).await;
+    }
+    let cell = search_cache::grid_aligned_bbox(bbox);
+    match cache.cells_are_complete(scope).await {
+        Some(true) => {
+            let outcome = cached_search(cache, scope, cell).await?;
+            if outcome.complete {
+                return Ok(TileSearch {
+                    outcome,
+                    covers_cell: true,
+                });
+            }
+            cache.record_cell_search(scope, false).await;
+        }
+        Some(false) => {}
+        None => {
+            let (cache, scope) = (cache.clone(), scope.clone());
+            tokio::spawn(async move {
+                if let Ok(outcome) = cached_search(&cache, &scope, cell).await {
+                    cache.record_cell_search(&scope, outcome.complete).await;
+                }
             });
         }
-        cache.mark_cells_truncated(scope).await;
     }
+    exact_search(cache, scope, bbox).await
+}
+
+/// Search exactly the tile's bbox. Every asset of the result is for the tile.
+async fn exact_search(
+    cache: &SearchCache,
+    scope: &SearchScope,
+    bbox: [f64; 4],
+) -> std::result::Result<TileSearch, Arc<TileServerError>> {
     Ok(TileSearch {
         outcome: cached_search(cache, scope, bbox).await?,
         covers_cell: false,
@@ -2797,8 +2825,25 @@ mod mock_api_tests {
         tile_to_wgs84_bbox(t.0, t.1, t.2)
     }
 
-    /// Two tiles in one grid cell send one upstream search for the cell, and
-    /// each tile keeps only the assets that touch it.
+    /// Wait for the background cell search of `scope` to record its result.
+    async fn cell_state(cache: &SearchCache, scope: &SearchScope) -> bool {
+        for _ in 0..500 {
+            if let Some(complete) = cache.cells_are_complete(scope).await {
+                return complete;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the cell search did not record a result within 5 s");
+    }
+
+    fn bboxes(requests: &Requests) -> Vec<serde_json::Value> {
+        let sent = requests.lock().unwrap();
+        sent.iter().map(|s| s["bbox"].clone()).collect()
+    }
+
+    /// Once the cache knows that a source's cells are complete, two tiles in
+    /// one grid cell use one search of the cell, and each tile keeps only the
+    /// assets that touch it.
     ///
     /// Regression: the first version keyed the cache on the cell but searched
     /// one tile's bbox, so a neighbour got that tile's assets. The second
@@ -2808,25 +2853,32 @@ mod mock_api_tests {
         let (base, requests) = mock_api().await;
         let cache = own_cache();
         let scope = SearchScope::new(&format!("{base}/edge"), "c", "visual", 7, 7);
+        let cell = serde_json::json!([13.95, 44.05, 14.0, 44.1]);
+
+        // Not known yet: the first tile gets its own search at once, and the
+        // cell search runs in the background.
+        let first = search_for_tile(&cache, &scope, tile(WEST)).await.unwrap();
+        assert!(!first.covers_cell);
+        assert!(cell_state(&cache, &scope).await, "1 of 7 items: complete");
+        let mut sent = bboxes(&requests);
+        sent.sort_by_key(ToString::to_string);
+        let mut want = vec![cell, serde_json::json!(tile(WEST))];
+        want.sort_by_key(ToString::to_string);
+        assert_eq!(sent, want);
 
         let west = search_for_tile(&cache, &scope, tile(WEST)).await.unwrap();
         let east = search_for_tile(&cache, &scope, tile(EAST)).await.unwrap();
 
         assert_eq!(ids(&west.assets_for(tile(WEST))), Vec::<String>::new());
         assert_eq!(ids(&east.assets_for(tile(EAST))), ["edge"]);
-        let sent = requests.lock().unwrap().clone();
-        assert_eq!(sent.len(), 1, "one search for the shared cell");
-        assert_eq!(
-            sent[0]["bbox"],
-            serde_json::json!([13.95, 44.05, 14.0, 44.1])
-        );
+        assert_eq!(requests.lock().unwrap().len(), 2, "no further request");
     }
 
     /// A cell search that the item limit cut off can miss a tile's items, so
-    /// the tile searches its own bbox. Later tiles of that source skip the
-    /// cell search.
+    /// the tiles of that source search their own bbox and make no more cell
+    /// searches.
     #[tokio::test]
-    async fn a_cut_off_cell_search_falls_back_to_the_exact_tile_search() {
+    async fn a_source_with_cut_off_cells_searches_each_tile_exactly() {
         let (base, requests) = mock_api().await;
         let cache = own_cache();
         // `/dense` always answers with a full page: 3 items for limit 3.
@@ -2834,20 +2886,45 @@ mod mock_api_tests {
 
         let west = search_for_tile(&cache, &scope, tile(WEST)).await.unwrap();
         assert_eq!(ids(&west.assets_for(tile(WEST))), ["d0", "d1", "d2"]);
+        assert!(!cell_state(&cache, &scope).await, "3 of 3 items: cut off");
         let east = search_for_tile(&cache, &scope, tile(EAST)).await.unwrap();
         assert_eq!(ids(&east.assets_for(tile(EAST))), ["d0", "d1", "d2"]);
 
-        let sent = requests.lock().unwrap().clone();
-        let boxes: Vec<&serde_json::Value> = sent.iter().map(|s| &s["bbox"]).collect();
+        let mut sent = bboxes(&requests);
+        sent.sort_by_key(ToString::to_string);
+        let mut want = vec![
+            serde_json::json!([13.95, 44.05, 14.0, 44.1]),
+            serde_json::json!(tile(WEST)),
+            serde_json::json!(tile(EAST)),
+        ];
+        want.sort_by_key(ToString::to_string);
         assert_eq!(
-            boxes,
-            [
-                &serde_json::json!([13.95, 44.05, 14.0, 44.1]),
-                &serde_json::json!(tile(WEST)),
-                &serde_json::json!(tile(EAST)),
-            ],
-            "cell, then west exact; east goes straight to its exact search"
+            sent, want,
+            "one cell search, then one exact search per tile"
         );
+    }
+
+    /// A source with complete cells meets a cell that is cut off: that tile
+    /// falls back to its exact search, and the source changes to cut off.
+    #[tokio::test]
+    async fn a_cut_off_cell_in_a_complete_source_falls_back_to_the_exact_search() {
+        let (base, requests) = mock_api().await;
+        let cache = own_cache();
+        let scope = SearchScope::new(&format!("{base}/dense"), "c", "visual", 3, 3);
+        cache.record_cell_search(&scope, true).await;
+
+        let west = search_for_tile(&cache, &scope, tile(WEST)).await.unwrap();
+
+        assert!(!west.covers_cell);
+        assert_eq!(ids(&west.assets_for(tile(WEST))), ["d0", "d1", "d2"]);
+        assert_eq!(
+            bboxes(&requests),
+            [
+                serde_json::json!([13.95, 44.05, 14.0, 44.1]),
+                serde_json::json!(tile(WEST)),
+            ]
+        );
+        assert_eq!(cache.cells_are_complete(&scope).await, Some(false));
     }
 
     /// A tile at least one cell wide has no neighbour to share with. It
@@ -2877,9 +2954,11 @@ mod mock_api_tests {
         let cache = own_cache();
         let api = format!("{base}/edge");
 
-        for max_total_items in [7, 64] {
+        // A wide tile: one exact search, and no background cell search.
+        let wide = tile_to_wgs84_bbox(10, 551, 372);
+        for max_total_items in [7, 64, 7, 64] {
             let scope = SearchScope::new(&api, "c", "visual", 7, max_total_items);
-            search_for_tile(&cache, &scope, tile(EAST)).await.unwrap();
+            search_for_tile(&cache, &scope, wide).await.unwrap();
         }
 
         assert_eq!(requests.lock().unwrap().len(), 2);
