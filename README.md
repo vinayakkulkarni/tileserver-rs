@@ -89,7 +89,7 @@ Numbers are from the October 2026 quiet-host benchmarks, including the rows wher
 ## Requirements
 
 - [Rust 1.98+](https://www.rust-lang.org/)
-- [Node.js 24+](https://nodejs.org/) with [pnpm 12](https://pnpm.io/) (via `corepack enable`)
+- [Node.js 26+](https://nodejs.org/) with [pnpm 12](https://pnpm.io/) (via `corepack enable`)
 - (Optional) [Docker](https://www.docker.com/)
 
 ### For Native Rendering (Optional)

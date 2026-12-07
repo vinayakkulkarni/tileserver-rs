@@ -6,7 +6,7 @@
  * plugin strips event-handler attributes and unsafe URLs, and the blocked
  * tags below are removed from the tree entirely.
  */
-import security from '@comark/nuxt/plugins/security';
+import security from '@comark/vue/plugins/security';
 
 const blockedTags = [
   'script',
