@@ -387,14 +387,30 @@ pub fn extract_assets_from_item_collection(
 /// virtual-hosted form. Every other URL — including virtual-hosted S3 URLs and
 /// non-S3 hosts — is returned unchanged, so this is a no-op for catalogues
 /// that already use one consistent form.
+///
+/// A URL is also left unchanged when the rewrite would stop it from working:
+///
+/// - The bucket name is not a single DNS label (it has a dot, an upper-case
+///   letter or an underscore). The S3 wildcard certificate covers one label
+///   only, so `my.bucket.s3.<region>.amazonaws.com` fails TLS verification.
+/// - The URL is presigned. The signature covers the host, so a new host makes
+///   S3 reject the request.
+/// - The URL has a port or user info, which the virtual-hosted form built here
+///   does not carry.
 #[must_use]
 pub(crate) fn canonicalize_asset_href(href: &str) -> String {
-    // `Url` handles the scheme, host case, port and user info, so the checks
-    // below only have to reason about the parts this rewrite cares about.
+    // This runs once per asset per tile. Almost no href is a path-style S3
+    // URL, so reject the common case before paying for a URL parse.
+    if !href.starts_with("https://s3.") {
+        return href.to_string();
+    }
     let Ok(url) = url::Url::parse(href) else {
         return href.to_string();
     };
-    if url.scheme() != "https" {
+    if url.port().is_some() || !url.username().is_empty() || url.password().is_some() {
+        return href.to_string();
+    }
+    if url.query_pairs().any(|(name, _)| is_signature_param(&name)) {
         return href.to_string();
     }
     let Some(host) = url.host_str() else {
@@ -413,7 +429,7 @@ pub(crate) fn canonicalize_asset_href(href: &str) -> String {
     let Some((bucket, key)) = path.split_once('/') else {
         return href.to_string();
     };
-    if bucket.is_empty() || key.is_empty() {
+    if key.is_empty() || !is_virtual_hostable_bucket(bucket) {
         return href.to_string();
     }
     // `s3.<region>.amazonaws.com` -> `<bucket>.s3.<region>.amazonaws.com`.
@@ -432,6 +448,27 @@ pub(crate) fn canonicalize_asset_href(href: &str) -> String {
         out.push_str(fragment);
     }
     out
+}
+
+/// Whether `bucket` can be the first label of a virtual-hosted S3 host.
+///
+/// It must be one DNS label: 3 to 63 characters from `a-z`, `0-9` and `-`,
+/// with a letter or digit at each end. A dot is the important exclusion: the
+/// S3 certificate is `*.s3.<region>.amazonaws.com`, and a wildcard matches one
+/// label, so a dotted bucket fails TLS verification in the virtual-hosted form
+/// while its path-style URL works.
+fn is_virtual_hostable_bucket(bucket: &str) -> bool {
+    let bytes = bucket.as_bytes();
+    let is_alnum = |b: &u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    (3..=63).contains(&bytes.len())
+        && bytes.first().is_some_and(is_alnum)
+        && bytes.last().is_some_and(is_alnum)
+        && bytes.iter().all(|b| is_alnum(b) || *b == b'-')
+}
+
+/// Whether a query parameter marks a presigned S3 URL (SigV4 or SigV2).
+fn is_signature_param(name: &str) -> bool {
+    name.eq_ignore_ascii_case("X-Amz-Signature") || name == "Signature"
 }
 
 /// Extract a single COG asset from a typed [`stac::Item`], first by
@@ -1127,6 +1164,45 @@ mod tests {
             canonicalize_asset_href("https://s3.us-west-2.amazonaws.com/bucket/key.tif#frag"),
             "https://bucket.s3.us-west-2.amazonaws.com/key.tif#frag"
         );
+    }
+
+    #[test]
+    fn test_canonicalize_asset_href_keeps_buckets_that_are_not_one_dns_label() {
+        // `my.bucket.s3.us-west-2.amazonaws.com` does not match the S3 wildcard
+        // certificate, so the path-style URL is the only one that works.
+        for href in [
+            "https://s3.us-west-2.amazonaws.com/my.bucket/key.tif",
+            "https://s3.amazonaws.com/data.example.org/a/b.tif",
+            "https://s3.us-west-2.amazonaws.com/MyBucket/key.tif",
+            "https://s3.us-west-2.amazonaws.com/my_bucket/key.tif",
+            "https://s3.us-west-2.amazonaws.com/-bucket/key.tif",
+            "https://s3.us-west-2.amazonaws.com/bucket-/key.tif",
+            "https://s3.us-west-2.amazonaws.com/ab/key.tif",
+        ] {
+            assert_eq!(canonicalize_asset_href(href), href, "unchanged: {href}");
+        }
+    }
+
+    #[test]
+    fn test_canonicalize_asset_href_keeps_presigned_urls() {
+        // The signature covers the host. A rewritten host gives HTTP 403.
+        for href in [
+            "https://s3.us-west-2.amazonaws.com/bucket/key.tif?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-SignedHeaders=host&X-Amz-Signature=abc123",
+            "https://s3.us-west-2.amazonaws.com/bucket/key.tif?x-amz-signature=abc123",
+            "https://s3.amazonaws.com/bucket/key.tif?AWSAccessKeyId=AKIA&Expires=1&Signature=abc",
+        ] {
+            assert_eq!(canonicalize_asset_href(href), href, "unchanged: {href}");
+        }
+    }
+
+    #[test]
+    fn test_canonicalize_asset_href_keeps_port_and_user_info() {
+        for href in [
+            "https://s3.us-west-2.amazonaws.com:8443/bucket/key.tif",
+            "https://user:pw@s3.us-west-2.amazonaws.com/bucket/key.tif",
+        ] {
+            assert_eq!(canonicalize_asset_href(href), href, "unchanged: {href}");
+        }
     }
 
     #[test]
