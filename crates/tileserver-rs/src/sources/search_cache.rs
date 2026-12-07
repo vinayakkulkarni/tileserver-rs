@@ -100,6 +100,7 @@ pub struct SearchScope {
     asset_role: Arc<str>,
     max_items: usize,
     max_total_items: usize,
+    datetime: Option<Arc<str>>,
 }
 
 impl SearchScope {
@@ -118,7 +119,22 @@ impl SearchScope {
             asset_role: Arc::from(asset_role),
             max_items,
             max_total_items,
+            datetime: None,
         }
+    }
+
+    /// Limit every search to one instant (the STAC `datetime` parameter).
+    /// `None` leaves the query without a time filter.
+    #[must_use]
+    pub fn pinned_to(mut self, datetime: Option<&str>) -> Self {
+        self.datetime = datetime.map(Arc::from);
+        self
+    }
+
+    /// The instant every search is limited to, if any.
+    #[must_use]
+    pub fn datetime(&self) -> Option<&str> {
+        self.datetime.as_deref()
     }
 
     /// STAC API root URL.
@@ -379,6 +395,7 @@ mod tests {
             title: id.to_string(),
             datetime: None,
             cloud_cover: None,
+            grid_code: None,
         }
     }
 

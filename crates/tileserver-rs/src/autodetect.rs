@@ -163,6 +163,7 @@ fn auto_source_config(id: String, source_type: SourceType, path: &Path) -> Sourc
         mosaic_max_assets: 8,
         search_bbox_pad: 0.0,
         stac_bbox: None,
+        datetime: None,
         pixel_selection: crate::config::PixelSelectionMethod::First,
         tile_path_template: None,
         tms: false,

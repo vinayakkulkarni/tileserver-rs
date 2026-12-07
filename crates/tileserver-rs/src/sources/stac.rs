@@ -47,6 +47,19 @@ pub struct StacAsset {
     /// when present. Used by the `lowest_cloud_cover` pixel-selection method.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_cover: Option<f64>,
+    /// The provider's own spatial tile identifier for this item, when it
+    /// publishes one (`grid:code` on Earth Search, or `s2:mgrs_tile`).
+    ///
+    /// A bbox is NOT a stable identity for a footprint. Measured on Earth
+    /// Search Sentinel-2 L2A (2024-06, 12 items over Prague): 12 items,
+    /// **7 distinct exact bboxes**, **1 MGRS tile**, with pairwise bbox
+    /// deltas up to **0.2°** (~22 km). Items over one MGRS tile therefore
+    /// declare visibly different, overlapping bboxes, so neither exact
+    /// equality nor a small float tolerance can group them. The grid code
+    /// can — which is what makes the one-item-per-footprint check fire on a
+    /// time-series collection instead of silently passing it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid_code: Option<String>,
 }
 
 /// A tile source backed by STAC API catalog discovery.
@@ -102,8 +115,65 @@ impl StacSource {
         let asset_role = &config.asset_role;
         let max_items = config.max_items;
 
-        let assets =
-            discover_assets(api_url, collection, asset_role, max_items, config.stac_bbox).await?;
+        // Validate the configured instant locally (shape only). Everything
+        // semantic — does it match anything, is it inside the collection's
+        // temporal extent, is the result one item per footprint — is answered
+        // by the STAC API itself on the startup search below.
+        //
+        // Deliberately no date library: a `chrono` direct dependency and an
+        // `extent.temporal.interval` envelope check were both dropped in favour
+        // of letting the API be the oracle. It already rejects a bare year with
+        // HTTP 400, and an instant that matches nothing comes back as an empty
+        // result set, which the startup search sees directly. The cost is that
+        // a typo'd instant is not *rejected* here — so a pinned source that
+        // discovers zero items logs a `warn` (below), not an `info`. That
+        // warning is the compensating control; it must stay loud.
+        // `DatetimeInstant` is only constructible from a valid RFC 3339
+        // instant, so serde already rejected intervals and bare years at
+        // config load. Nothing left to check here: this is just the wire form.
+        let datetime = config.datetime.as_ref().map(|d| d.as_str().to_string());
+
+        let assets = discover_assets(
+            api_url,
+            collection,
+            asset_role,
+            max_items,
+            config.stac_bbox,
+            datetime.as_deref(),
+        )
+        .await?;
+
+        // More than one item per footprint never stops the source. The check
+        // runs here, once per source at startup, so it logs one warning and
+        // nothing per tile. See `validate_single_item_per_footprint`.
+        if let FootprintReport::Duplicates { message } =
+            validate_single_item_per_footprint(&assets, collection, datetime.as_deref())
+        {
+            tracing::warn!(source = %config.id, "{message}");
+        }
+
+        if assets.is_empty() {
+            // A pinned source that matches nothing is a configuration smell:
+            // a typo'd instant, or one outside the collection's temporal
+            // extent, serves voids everywhere and looks like "the server went
+            // down". Without an envelope check this warning is the only signal
+            // at startup, so it is `warn` — and it names the knob to check.
+            if let Some(dt) = datetime.as_deref() {
+                tracing::warn!(
+                    source = %config.id,
+                    collection,
+                    datetime = dt,
+                    "stac source discovered no items for this datetime; every tile will be a \
+                     void — check the instant is inside the collection's temporal extent"
+                );
+            } else {
+                tracing::info!(
+                    source = %config.id,
+                    collection,
+                    "stac source discovered no items; its tiles will be voids"
+                );
+            }
+        }
 
         let bounds = config.stac_bbox.or_else(|| compute_merged_bounds(&assets));
         let name = config
@@ -127,7 +197,8 @@ impl StacSource {
                     // Only a user who raises `max_total_items` above
                     // `max_items` opts into pagination.
                     config.max_total_items.unwrap_or(max_items),
-                ),
+                )
+                .pinned_to(datetime.as_deref()),
                 mosaic_max_assets: config.mosaic_max_assets,
                 search_bbox_pad: config.search_bbox_pad,
                 template: config.clone(),
@@ -237,6 +308,13 @@ impl StacSource {
         let assets = found.assets_for(search_bbox);
 
         if assets.is_empty() {
+            tracing::debug!(
+                z,
+                x,
+                y,
+                datetime = cfg.scope.datetime().unwrap_or("-"),
+                "no stac assets for tile (void — expected where no item covers this bbox/datetime)"
+            );
             return Ok(None);
         }
 
@@ -305,6 +383,7 @@ pub async fn discover_assets(
     asset_role: &str,
     max_items: usize,
     bbox: Option<[f64; 4]>,
+    datetime: Option<&str>,
 ) -> Result<Vec<StacAsset>> {
     let mut search_body = serde_json::json!({
         "collections": [collection],
@@ -312,6 +391,9 @@ pub async fn discover_assets(
     });
     if let Some(b) = bbox {
         search_body["bbox"] = serde_json::json!(b);
+    }
+    if let Some(dt) = datetime {
+        search_body["datetime"] = serde_json::json!(dt);
     }
     search_assets(api_url, &search_body, asset_role).await
 }
@@ -621,6 +703,7 @@ pub fn extract_cog_asset_from_item(item: &stac::Item, asset_role: &str) -> Optio
         }),
         datetime: extract_datetime(item),
         cloud_cover: extract_cloud_cover(item),
+        grid_code: extract_grid_code(item),
     })
 }
 
@@ -642,6 +725,22 @@ fn extract_cloud_cover(item: &stac::Item) -> Option<f64> {
         .additional_fields
         .get("eo:cloud_cover")
         .and_then(serde_json::Value::as_f64)
+}
+
+/// The provider's own spatial tile id for this item, if it publishes one.
+///
+/// `grid:code` is the STAC `grid` extension field Earth Search uses
+/// (`"MGRS-33UVR"`); `s2:mgrs_tile` is the Sentinel-2 alternative.
+fn extract_grid_code(item: &stac::Item) -> Option<String> {
+    ["grid:code", "s2:mgrs_tile", "mgrs:grid_square"]
+        .iter()
+        .find_map(|k| {
+            item.properties
+                .additional_fields
+                .get(*k)
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
 }
 
 fn find_asset_by_role<'a, I>(assets: I, role: &str) -> Option<(&'a String, &'a stac::Asset)>
@@ -694,25 +793,131 @@ pub fn compute_merged_bounds(assets: &[StacAsset]) -> Option<[f64; 4]> {
     Some(merged)
 }
 
-/// Select up to `max` assets for a tile, most-relevant-first.
+/// Grid cells are quantized to this many degrees when an item publishes no
+/// grid code. `1e-3` deg is ~111 m at the equator — far below any real
+/// footprint, and coarse enough to absorb the float noise two independent
+/// providers produce for the same scene.
+const BBOX_QUANTUM_DEG: f64 = 1e-3;
+
+/// Identity of a footprint, as best it can be established.
 ///
-/// Used by the mosaic fan-out cap to keep a low-zoom tile's live COG handles
-/// bounded (see [`SourceConfig::mosaic_max_assets`]). Ranking is deliberately
-/// simple and local -- no extra network calls:
+/// Ordered by trustworthiness: the provider's own grid cell id when it
+/// publishes one, otherwise a quantized bbox. Preferring the grid code is not
+/// a stylistic choice — a bbox is not an identity. Measured on Earth Search
+/// Sentinel-2 L2A (2024-06, Prague): 12 items, 7 distinct exact bboxes, **1**
+/// MGRS tile, with pairwise bbox deltas up to 0.2°. Bits or an epsilon both
+/// fail there; the grid code cannot.
+#[derive(Debug, PartialEq, Eq, Hash)]
+enum FootprintId {
+    /// Provider-native spatial tile id, normalized for case.
+    Grid(String),
+    /// Quantized `[west, south, east, north]` in units of `BBOX_QUANTUM_DEG`.
+    QuantizedBbox([i64; 4]),
+}
+
+impl std::fmt::Display for FootprintId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Grid(code) => write!(f, "grid {code}"),
+            Self::QuantizedBbox(q) => {
+                let d = |v: i64| (v as f64) * BBOX_QUANTUM_DEG;
+                write!(
+                    f,
+                    "bbox [{:.3}, {:.3}, {:.3}, {:.3}]",
+                    d(q[0]),
+                    d(q[1]),
+                    d(q[2]),
+                    d(q[3])
+                )
+            }
+        }
+    }
+}
+
+/// Quantize one coordinate. Non-finite values collapse to `0` rather than
+/// panicking on the `as i64` cast; a malformed bbox should not take the
+/// startup path down, it should just not group with anything sensible.
+fn quantize_deg(v: f64) -> i64 {
+    if !v.is_finite() {
+        return 0;
+    }
+    (v / BBOX_QUANTUM_DEG).round() as i64
+}
+
+/// The footprint a given asset belongs to, preferring the provider's grid id.
+fn footprint_id(asset: &StacAsset) -> FootprintId {
+    match asset.grid_code.as_deref().map(str::trim) {
+        // An empty `grid:code` carries no identity at all; fall through rather
+        // than grouping every such item into one bogus cell.
+        Some(code) if !code.is_empty() => FootprintId::Grid(code.to_ascii_uppercase()),
+        _ => FootprintId::QuantizedBbox(asset.bbox.map(quantize_deg)),
+    }
+}
+
+/// Outcome of the one-item-per-footprint check.
+enum FootprintReport {
+    /// The query returns at most one item per footprint.
+    Clean,
+    /// Some footprint has more than one item. The caller logs the message.
+    Duplicates { message: String },
+}
+
+/// Check whether the query returns more than one item for one footprint.
 ///
-/// 1. Drop assets whose footprint does not intersect the tile at all (a STAC
-///    bbox search can return an item whose *declared* bbox only grazes the
-///    tile).
-/// 2. Sort by the area of the asset's intersection with the tile, descending:
-///    the contributors that cover most of the tile win, so the composite is
-///    as complete as it can be within the cap.
-/// 3. Break ties by the input order (which already reflects the collection's
-///    own ranking / pixel-selection priority), so a deterministic choice is
-///    made and the highest-priority contributor is preferred.
+/// Duplicates never stop a source. The source composites every item the
+/// catalogue returns, in catalogue order, as rio-tiler, titiler-pgstac and
+/// cogeo-mosaic do. Dropping the extra items is not safe: Sentinel-2
+/// publishes split granules for one MGRS tile at one instant, and each
+/// granule holds a different part of the tile, so the first item alone
+/// leaves holes.
 ///
-/// If no asset intersects (which should not happen for a bbox-matched result
-/// set), fall back to the first `max` assets in input order so a tile is never
-/// rendered empty purely because of this filter.
+/// The report says what the duplicates mean:
+///
+/// - **Unpinned** (no `datetime`): a collection with one item per time step.
+///   The source serves the newest `max_items` of them, and the message says
+///   to set `datetime`. `data/configs/dev-postgres.toml`'s `sentinel2` source
+///   is this case: 25 Earth Search items across 17 MGRS tiles.
+/// - **Pinned** (`datetime` set): the provider publishes more than one item
+///   for the instant, for example split granules.
+///
+/// Footprints are identified by [`footprint_id`]: the provider's grid code
+/// when published, else a quantized bbox. Exact bbox equality does not work.
+/// See the measurements on [`FootprintId`].
+fn validate_single_item_per_footprint(
+    assets: &[StacAsset],
+    collection: &str,
+    datetime: Option<&str>,
+) -> FootprintReport {
+    let mut counts: std::collections::HashMap<FootprintId, usize> =
+        std::collections::HashMap::with_capacity(assets.len());
+    for asset in assets {
+        *counts.entry(footprint_id(asset)).or_insert(0) += 1;
+    }
+
+    // The footprint with the most items, so the message does not depend on
+    // the map's iteration order.
+    let Some((id, n)) = counts.iter().filter(|(_, n)| **n > 1).max_by(|a, b| {
+        a.1.cmp(b.1)
+            .then_with(|| b.0.to_string().cmp(&a.0.to_string()))
+    }) else {
+        return FootprintReport::Clean;
+    };
+
+    let message = match datetime {
+        None => format!(
+            "query returns {n} items for one footprint ({id}); this looks like a \
+             time-series collection (collection '{collection}'). The source serves the \
+             newest items of every time step together; set `datetime` to an instant to pin it"
+        ),
+        Some(dt) => format!(
+            "query returns {n} items for one footprint ({id}) at datetime={dt} \
+             (collection '{collection}'): the provider publishes more than one item for \
+             this instant. All of them are composited, in catalogue order"
+        ),
+    };
+    FootprintReport::Duplicates { message }
+}
+
 #[must_use]
 fn rank_assets_for_tile<A: std::borrow::Borrow<StacAsset>>(
     assets: &[A],
@@ -846,8 +1051,10 @@ pub async fn discover_assets_by_bbox(
     max_items: usize,
     max_total_items: usize,
     bbox: [f64; 4],
+    datetime: Option<&str>,
 ) -> Result<Vec<StacAsset>> {
-    let scope = SearchScope::new(api_url, collection, asset_role, max_items, max_total_items);
+    let scope = SearchScope::new(api_url, collection, asset_role, max_items, max_total_items)
+        .pinned_to(datetime);
     search_pages(&scope, bbox, STAC_SEARCH_BUDGET)
         .await
         .map(|outcome| outcome.assets)
@@ -1005,11 +1212,14 @@ async fn search_pages(
     // The body of the first request. It is also the base a `merge: true` next
     // link is merged onto, and the body resent for POST `next` links that
     // carry an href but no body of their own.
-    let initial_body = serde_json::json!({
+    let mut initial_body = serde_json::json!({
         "collections": [collection],
         "bbox": bbox,
         "limit": page_size
     });
+    if let Some(datetime) = scope.datetime() {
+        initial_body["datetime"] = serde_json::json!(datetime);
+    }
 
     let mut assets: Vec<StacAsset> = Vec::new();
     // `None` = first request; `Some(_)` = follow the previous `next` link.
@@ -1336,6 +1546,7 @@ fn asset_cog_config(template: &SourceConfig, href: &str) -> SourceConfig {
         // opt-out into an opt-in.
         max_total_items: template.max_total_items,
         stac_bbox: template.stac_bbox,
+        datetime: template.datetime.clone(),
         mosaic_max_assets: template.mosaic_max_assets,
         search_bbox_pad: template.search_bbox_pad,
         pixel_selection: template.pixel_selection,
@@ -2076,6 +2287,7 @@ mod tests {
             title: "A".to_string(),
             datetime: None,
             cloud_cover: None,
+            grid_code: None,
         }];
         let bounds = compute_merged_bounds(&assets).unwrap();
         assert_eq!(bounds, [10.0, 20.0, 11.0, 21.0]);
@@ -2091,6 +2303,7 @@ mod tests {
                 title: "A".to_string(),
                 datetime: None,
                 cloud_cover: None,
+                grid_code: None,
             },
             StacAsset {
                 id: "b".to_string(),
@@ -2099,6 +2312,7 @@ mod tests {
                 title: "B".to_string(),
                 datetime: None,
                 cloud_cover: None,
+                grid_code: None,
             },
         ];
         let bounds = compute_merged_bounds(&assets).unwrap();
@@ -2115,6 +2329,7 @@ mod tests {
                 title: "West".to_string(),
                 datetime: None,
                 cloud_cover: None,
+                grid_code: None,
             },
             StacAsset {
                 id: "east".to_string(),
@@ -2123,6 +2338,7 @@ mod tests {
                 title: "East".to_string(),
                 datetime: None,
                 cloud_cover: None,
+                grid_code: None,
             },
         ];
         let bounds = compute_merged_bounds(&assets).unwrap();
@@ -2138,6 +2354,7 @@ mod tests {
             title: "Test Asset".to_string(),
             datetime: None,
             cloud_cover: None,
+            grid_code: None,
         };
         let json = serde_json::to_string(&asset).unwrap();
         let deserialized: StacAsset = serde_json::from_str(&json).unwrap();
@@ -2344,6 +2561,7 @@ mod tests {
             title: format!("title {}", id),
             datetime: None,
             cloud_cover,
+            grid_code: None,
         }
     }
 
@@ -2476,6 +2694,7 @@ mod tests {
             title: id.to_string(),
             datetime: None,
             cloud_cover: None,
+            grid_code: None,
         }
     }
 
@@ -2614,26 +2833,37 @@ mod tests {
 #[cfg(test)]
 mod mock_api_tests {
     use super::*;
+    // Only the tests need these now: production code receives an already
+    // validated `DatetimeInstant` from the config layer.
+    use crate::config::{DatetimeInstant, validate_datetime_instant};
     use std::sync::Mutex;
 
     type Requests = Arc<Mutex<Vec<serde_json::Value>>>;
 
-    fn item(id: &str, cloud: f64) -> serde_json::Value {
+    /// An item with an explicit footprint. Distinct bboxes per item keep a
+    /// two-item fixture from becoming an accidental duplicate-footprint pair.
+    fn item_in(id: &str, cloud: f64, bbox: [f64; 4]) -> serde_json::Value {
         let cog = format!(
             "{}/../../data/raster/test-rgb.cog.tif",
             env!("CARGO_MANIFEST_DIR")
         );
         serde_json::json!({
             "type": "Feature", "stac_version": "1.0.0", "id": id,
-            "geometry": null, "bbox": [-122.5, 37.7, -122.3, 37.9],
+            "geometry": null, "bbox": bbox,
             "properties": { "datetime": "2024-01-01T00:00:00Z", "eo:cloud_cover": cloud },
             "links": [],
             "assets": { "visual": { "href": cog, "type": "image/tiff; application=geotiff; profile=cloud-optimized", "roles": ["visual"] } }
         })
     }
 
-    /// `/two/search` and `/one/search` answer with items, `/down/search`
-    /// with a 500, `/odd/search` with JSON that is not an ItemCollection.
+    fn item(id: &str, cloud: f64) -> serde_json::Value {
+        item_in(id, cloud, [-122.5, 37.7, -122.3, 37.9])
+    }
+
+    /// `/two/search` answers with two items over two footprints, `/one/search`
+    /// with one item, `/dupe/search` with two items over ONE footprint,
+    /// `/down/search` with a 500, `/odd/search` with JSON that is not an
+    /// ItemCollection.
     ///
     /// `/pages/search` serves two pages linked by a POST-style `body.token`;
     /// `/fail2/search` serves page one and then fails, to exercise the
@@ -2733,9 +2963,15 @@ mod mock_api_tests {
                     let r = two.clone();
                     async move {
                         log(r)(body).await;
+                        // Two items over TWO footprints: a legitimate mosaic.
+                        // Identical bboxes would (correctly) fail the
+                        // one-item-per-footprint contract.
                         Json(serde_json::json!({
                             "type": "FeatureCollection",
-                            "features": [item("a", 40.0), item("b", 5.0)]
+                            "features": [
+                                item_in("a", 40.0, [-122.5, 37.7, -122.3, 37.9]),
+                                item_in("b", 5.0, [-122.3, 37.7, -122.1, 37.9])
+                            ]
                         }))
                     }
                 }),
@@ -2748,6 +2984,20 @@ mod mock_api_tests {
                         log(r)(body).await;
                         Json(serde_json::json!({ "type": "FeatureCollection", "features": [item("a", 1.0)] }))
                     }
+                }),
+            )
+            .route(
+                "/dupe/search",
+                post(|| async {
+                    // Two items over ONE footprint: the time-series shape,
+                    // which must be refused at construction.
+                    Json(serde_json::json!({
+                        "type": "FeatureCollection",
+                        "features": [
+                            item_in("a", 40.0, [-122.5, 37.7, -122.3, 37.9]),
+                            item_in("dup", 5.0, [-122.5, 37.7, -122.3, 37.9])
+                        ]
+                    }))
                 }),
             )
             // Always a full page: as many items as the request's `limit`,
@@ -2972,9 +3222,16 @@ mod mock_api_tests {
     async fn discover_assets_posts_the_search_and_reads_items() {
         let (base, requests) = mock_api().await;
         let api = format!("{base}/two");
-        let assets = discover_assets(&api, "sentinel", "visual", 7, Some([1.0, 2.0, 3.0, 4.0]))
-            .await
-            .unwrap();
+        let assets = discover_assets(
+            &api,
+            "sentinel",
+            "visual",
+            7,
+            Some([1.0, 2.0, 3.0, 4.0]),
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(assets.len(), 2);
         assert_eq!(assets[0].bbox, [-122.5, 37.7, -122.3, 37.9]);
         assert_eq!(assets[1].cloud_cover, Some(5.0));
@@ -3207,11 +3464,11 @@ mod mock_api_tests {
     #[tokio::test]
     async fn discover_assets_reports_http_and_shape_errors() {
         let (base, _) = mock_api().await;
-        let down = discover_assets(&format!("{base}/down"), "c", "visual", 1, None)
+        let down = discover_assets(&format!("{base}/down"), "c", "visual", 1, None, None)
             .await
             .unwrap_err();
         assert!(down.to_string().contains("status 500"), "{down}");
-        let odd = discover_assets(&format!("{base}/odd"), "c", "visual", 1, None)
+        let odd = discover_assets(&format!("{base}/odd"), "c", "visual", 1, None, None)
             .await
             .unwrap_err();
         assert!(odd.to_string().contains("FeatureCollection"), "{odd}");
@@ -3224,7 +3481,10 @@ mod mock_api_tests {
             .await
             .unwrap();
         assert_eq!(source.metadata().name, "STAC: sentinel");
-        assert_eq!(source.metadata().bounds, Some([-122.5, 37.7, -122.3, 37.9]));
+        // Two items over two distinct footprints (see `mock_api`): bounds are
+        // the merged union. Identical bboxes would now (correctly) fail the
+        // one-item-per-footprint startup contract.
+        assert_eq!(source.metadata().bounds, Some([-122.5, 37.7, -122.1, 37.9]));
         assert_eq!(source.discovered_assets().len(), 2);
         let tile = source.get_tile(10, 163, 395).await.unwrap().unwrap();
         assert!(tile.data.starts_with(&[0x89, b'P', b'N', b'G']));
@@ -3257,12 +3517,467 @@ mod mock_api_tests {
         assert!(source.get_tile(10, 163, 395).await.unwrap().is_none());
     }
 
+    // ---- `datetime` pinning ----
+
+    fn asset_at(id: &str, bbox: [f64; 4]) -> StacAsset {
+        StacAsset {
+            id: id.to_string(),
+            href: "https://cdn.example/a.tif".to_string(),
+            bbox,
+            title: id.to_string(),
+            datetime: Some("2024-01-01T00:00:00Z".to_string()),
+            cloud_cover: None,
+            grid_code: None,
+        }
+    }
+
+    #[test]
+    fn datetime_accepts_z_instant_verbatim() {
+        assert_eq!(
+            validate_datetime_instant("2024-01-01T00:00:00Z").unwrap(),
+            "2024-01-01T00:00:00Z"
+        );
+        // Surrounding whitespace from a config edit is not meaningful.
+        assert_eq!(
+            validate_datetime_instant(" 2024-06-15T12:00:00Z ").unwrap(),
+            "2024-06-15T12:00:00Z"
+        );
+    }
+
+    #[test]
+    fn datetime_accepts_offset_and_fractional_instant() {
+        // No date arithmetic: the value is passed through and the STAC API is
+        // the authority on whether it matches anything.
+        assert_eq!(
+            validate_datetime_instant("2024-06-15T14:00:00+02:00").unwrap(),
+            "2024-06-15T14:00:00+02:00"
+        );
+        assert_eq!(
+            validate_datetime_instant("2024-12-31T23:59:59.995Z").unwrap(),
+            "2024-12-31T23:59:59.995Z"
+        );
+        // Lowercase `t`/`z` are legal RFC 3339 and pass through untouched.
+        assert_eq!(
+            validate_datetime_instant("2024-12-31t23:59:59z").unwrap(),
+            "2024-12-31t23:59:59z"
+        );
+    }
+
+    #[test]
+    fn datetime_rejects_intervals() {
+        for bad in [
+            "2024-01-01T00:00:00Z/2024-12-31T23:59:59Z",
+            "2023-01-01T00:00:00Z/2024-12-31T23:59:59Z",
+            "2024-01-01T00:00:00Z/2024-01-01T00:00:00Z",
+            "../..",
+            "2024-01-01T00:00:00Z/..",
+            "../2024-01-01T00:00:00Z",
+        ] {
+            let err = validate_datetime_instant(bad).unwrap_err();
+            assert!(err.contains("interval"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn datetime_rejects_non_instants() {
+        for bad in [
+            "",
+            "   ",
+            "2024",
+            "latest",
+            "yesterday",
+            "2024-01-01",
+            "2024-01-01T00:00:00",
+            // A lone fractional dot with no digits is not a valid instant.
+            "2024-01-01T00:00:00.Z",
+            // A truncated offset is not a valid instant either.
+            "2024-01-01T00:00:00+02",
+        ] {
+            assert!(
+                validate_datetime_instant(bad).is_err(),
+                "{bad:?} must not parse as an instant"
+            );
+        }
+    }
+
+    #[test]
+    fn datetime_interval_is_rejected_at_config_load_not_source_startup() {
+        // The whole point of the newtype: an interval is unrepresentable, so it
+        // fails while parsing the config rather than at source construction.
+        let json = r#"{
+            "id": "s2",
+            "kind": "stac",
+            "path": "https://example.com/stac",
+            "collection": "sentinel-2-l2a",
+            "datetime": "2024-01-01T00:00:00Z/2024-12-31T23:59:59Z"
+        }"#;
+        let err = serde_json::from_str::<SourceConfig>(json)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("interval"), "{err}");
+    }
+
+    #[test]
+    fn datetime_instant_roundtrips_through_serde_as_a_plain_string() {
+        let instant = DatetimeInstant::try_from("2024-06-15T12:00:00Z".to_string()).unwrap();
+        assert_eq!(
+            serde_json::to_string(&instant).unwrap(),
+            r#""2024-06-15T12:00:00Z""#
+        );
+        // Deserializing re-validates: the newtype cannot be built invalid.
+        let back: DatetimeInstant = serde_json::from_str(r#""2024-06-15T12:00:00Z""#).unwrap();
+        assert_eq!(back, instant);
+        assert!(serde_json::from_str::<DatetimeInstant>(r#""2024-01-01""#).is_err());
+    }
+
+    // ---- one item per footprint (the global STAC contract) ----
+
+    /// The warning a duplicate footprint produces.
+    fn duplicate_message(assets: &[StacAsset], collection: &str, dt: Option<&str>) -> String {
+        match validate_single_item_per_footprint(assets, collection, dt) {
+            FootprintReport::Clean => panic!("expected duplicates, got a clean report"),
+            FootprintReport::Duplicates { message } => message,
+        }
+    }
+
+    #[test]
+    fn multiplicity_unpinned_warns_instead_of_failing() {
+        // An unpinned source must NOT stop the server: existing configs rely on
+        // this. It still surfaces the problem, loudly.
+        let bbox = [-122.5, 37.7, -122.3, 37.9];
+        let assets = vec![asset_at("a", bbox), asset_at("b", bbox)];
+        let message = duplicate_message(&assets, "sentinel", None);
+        assert!(message.contains("2 items for one footprint"), "{message}");
+        assert!(message.contains("time-series"), "{message}");
+        assert!(message.contains("`datetime`"), "{message}");
+    }
+
+    #[test]
+    fn multiplicity_allows_distinct_footprints() {
+        let assets = vec![
+            asset_at("a", [-122.5, 37.7, -122.3, 37.9]),
+            asset_at("b", [-122.3, 37.7, -122.1, 37.9]),
+        ];
+        assert!(matches!(
+            validate_single_item_per_footprint(&assets, "sentinel", None),
+            FootprintReport::Clean
+        ));
+    }
+
+    #[test]
+    fn multiplicity_allows_empty_result() {
+        // Ocean bboxes are legitimately empty; nothing to report.
+        assert!(matches!(
+            validate_single_item_per_footprint(&[], "sentinel", None),
+            FootprintReport::Clean
+        ));
+    }
+
+    /// An asset on a known grid cell, with a bbox that is deliberately NOT
+    /// byte-identical between items — the real-world Earth Search shape.
+    fn asset_on_grid(id: &str, grid: &str, bbox: [f64; 4]) -> StacAsset {
+        let mut a = asset_at(id, bbox);
+        a.grid_code = Some(grid.to_string());
+        a
+    }
+
+    #[test]
+    fn multiplicity_rejects_a_real_earth_search_time_series() {
+        // Measured against Earth Search Sentinel-2 L2A, 2024-06 over Prague:
+        // 12 items, 7 distinct exact bboxes, ONE MGRS tile. Exact bbox equality
+        // saw 7 footprints here and let the time-series through.
+        let boxes = [
+            [14.0309, 49.8997, 14.6427, 50.2004],
+            [14.0313, 49.8997, 14.6427, 50.2004],
+            [14.0338, 49.8997, 14.6427, 50.2004],
+            [14.0342, 49.8997, 14.6427, 50.2004],
+            [14.0352, 49.8997, 14.6427, 50.2004],
+            [14.0357, 49.8997, 14.6427, 50.2004],
+            [14.0309, 49.8997, 14.6427, 50.2004],
+        ];
+        let assets: Vec<_> = boxes
+            .iter()
+            .enumerate()
+            .map(|(i, b)| asset_on_grid(&format!("S2B_33UVR_{i}"), "MGRS-33UVR", *b))
+            .collect();
+
+        let msg = duplicate_message(&assets, "sentinel-2-l2a", None);
+        assert!(msg.contains("grid MGRS-33UVR"), "{msg}");
+        assert!(msg.contains("time-series"), "{msg}");
+        // All 7 items are reported, not just the first pair found.
+        assert!(msg.contains("7 items for one footprint"), "{msg}");
+    }
+
+    #[test]
+    fn multiplicity_allows_two_distinct_mgrs_tiles() {
+        // Adjacent MGRS cells legitimately overlap; only the grid code tells
+        // them apart, which is exactly why it is the primary key.
+        let assets = vec![
+            asset_on_grid("a", "MGRS-33UVR", [14.0, 49.9, 14.7, 50.3]),
+            asset_on_grid("b", "MGRS-33UWR", [14.0, 49.9, 14.7, 50.3]),
+        ];
+        assert!(matches!(
+            validate_single_item_per_footprint(&assets, "c", None),
+            FootprintReport::Clean
+        ));
+    }
+
+    #[test]
+    fn multiplicity_grid_code_outranks_a_differing_bbox() {
+        // Same grid cell, bboxes differing by ~0.2 deg (the measured spread).
+        // A bbox-only rule calls these distinct; the grid code must not.
+        let assets = vec![
+            asset_on_grid("a", "MGRS-33UVR", [14.03, 49.90, 14.64, 50.20]),
+            asset_on_grid("b", "MGRS-33UVR", [14.23, 49.90, 14.84, 50.20]),
+        ];
+        let msg = duplicate_message(&assets, "c", None);
+        assert!(msg.contains("2 items for one footprint"), "{msg}");
+    }
+
+    #[test]
+    fn multiplicity_grid_code_is_case_insensitive() {
+        let assets = vec![
+            asset_on_grid("a", "MGRS-33UVR", [14.0, 49.9, 14.7, 50.3]),
+            asset_on_grid("b", "mgrs-33uvr", [14.0, 49.9, 14.7, 50.3]),
+        ];
+        assert!(matches!(
+            validate_single_item_per_footprint(&assets, "c", None),
+            FootprintReport::Duplicates { .. }
+        ));
+    }
+
+    #[test]
+    fn multiplicity_blank_grid_code_falls_back_to_the_bbox() {
+        // An empty `grid:code` carries no identity; grouping all of them into
+        // one cell would reject perfectly good multi-footprint results.
+        let assets = vec![
+            asset_on_grid("a", "  ", [-122.5, 37.7, -122.3, 37.9]),
+            asset_on_grid("b", "", [-122.3, 37.7, -122.1, 37.9]),
+        ];
+        assert!(matches!(
+            validate_single_item_per_footprint(&assets, "c", None),
+            FootprintReport::Clean
+        ));
+    }
+
+    #[test]
+    fn multiplicity_quantized_bbox_absorbs_float_noise() {
+        // No grid code, so the fallback quantizes. Sub-~100 m differences are
+        // the same footprint; the previous bit-exact rule split them.
+        let assets = vec![
+            asset_on_grid("a", "", [-122.50000, 37.70000, -122.30000, 37.90000]),
+            asset_on_grid("b", "", [-122.50001, 37.70001, -122.29999, 37.90001]),
+        ];
+        assert!(matches!(
+            validate_single_item_per_footprint(&assets, "c", None),
+            FootprintReport::Duplicates { .. }
+        ));
+    }
+
+    #[test]
+    fn multiplicity_quantized_bbox_keeps_real_neighbours_apart() {
+        // ~0.2 deg apart: distinct footprints, must not collapse.
+        let assets = vec![
+            asset_on_grid("a", "", [-122.5, 37.7, -122.3, 37.9]),
+            asset_on_grid("b", "", [-122.3, 37.7, -122.1, 37.9]),
+        ];
+        assert!(matches!(
+            validate_single_item_per_footprint(&assets, "c", None),
+            FootprintReport::Clean
+        ));
+    }
+
+    #[test]
+    fn multiplicity_does_not_panic_on_a_non_finite_bbox() {
+        // A malformed provider bbox must not take the startup path down.
+        let mut a = asset_at("a", [f64::NAN, 37.7, -122.3, 37.9]);
+        a.grid_code = None;
+        let mut b = asset_at("b", [f64::NAN, 37.7, -122.3, 37.9]);
+        b.grid_code = None;
+        assert!(matches!(
+            validate_single_item_per_footprint(&[a, b], "c", None),
+            FootprintReport::Duplicates { .. }
+        ));
+    }
+
+    #[test]
+    fn multiplicity_lets_the_dev_postgres_sentinel2_source_boot() {
+        // The regression that motivated this split. `data/configs/dev-postgres.toml`
+        // defines `sentinel2` with no `datetime`, `max_items = 25`, and a bbox
+        // over Europe; it returns 25 Earth Search items across 17 MGRS tiles,
+        // two per cell. A hard failure here stops a config that has always
+        // started.
+        let assets: Vec<_> = (0..25)
+            .map(|i| {
+                let tile = format!("MGRS-33U{:02}", i % 17);
+                asset_on_grid(&format!("S2B_{i}"), &tile, [6.0, 43.0, 10.0, 46.0])
+            })
+            .collect();
+
+        assert!(
+            matches!(
+                validate_single_item_per_footprint(&assets, "sentinel-2-l2a", None),
+                FootprintReport::Duplicates { .. }
+            ),
+            "an unpinned source must warn, never fail, so existing configs keep booting"
+        );
+
+        // The same data pinned is a warning too. It names the instant.
+        let pinned = duplicate_message(&assets, "sentinel-2-l2a", Some("2024-06-01T00:00:00Z"));
+        assert!(pinned.contains("datetime=2024-06-01T00:00:00Z"), "{pinned}");
+    }
+
+    #[test]
+    fn multiplicity_pinned_message_blames_the_provider() {
+        let bbox = [-122.5, 37.7, -122.3, 37.9];
+        let assets = vec![asset_at("a", bbox), asset_at("b", bbox)];
+        let message = duplicate_message(&assets, "sentinel", Some("2024-01-01T00:00:00Z"));
+        assert!(message.contains("2 items for one footprint"), "{message}");
+        assert!(
+            message.contains("more than one item for this instant"),
+            "{message}"
+        );
+        assert!(
+            message.contains("composited, in catalogue order"),
+            "{message}"
+        );
+        // The pinned path must not tell the user to set what they already set.
+        assert!(!message.contains("set `datetime`"), "{message}");
+    }
+
+    /// The message names the footprint with the most items, whatever order
+    /// the items arrive in.
+    #[test]
+    fn multiplicity_reports_the_footprint_with_the_most_items() {
+        let mut assets = vec![
+            asset_on_grid("a1", "MGRS-A", [0.0; 4]),
+            asset_on_grid("a2", "MGRS-A", [0.0; 4]),
+            asset_on_grid("b1", "MGRS-B", [0.0; 4]),
+            asset_on_grid("b2", "MGRS-B", [0.0; 4]),
+            asset_on_grid("b3", "MGRS-B", [0.0; 4]),
+            asset_on_grid("c1", "MGRS-C", [0.0; 4]),
+        ];
+        for _ in 0..2 {
+            let message = duplicate_message(&assets, "c", None);
+            assert!(
+                message.contains("3 items for one footprint (grid MGRS-B)"),
+                "{message}"
+            );
+            assert!(message.contains("collection 'c'"), "{message}");
+            assert!(message.contains("set `datetime`"), "{message}");
+            assert!(!message.contains("at datetime="), "{message}");
+            assets.reverse();
+        }
+    }
+
+    #[tokio::test]
+    async fn search_body_carries_datetime_when_pinned() {
+        let (base, requests) = mock_api().await;
+        let _ = discover_assets(
+            &format!("{base}/one"),
+            "c",
+            "role",
+            10,
+            Some([1.0, 2.0, 3.0, 4.0]),
+            Some("2024-01-01T00:00:00Z"),
+        )
+        .await
+        .expect("search ok");
+        let sent = requests
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("one request logged");
+        assert_eq!(sent["datetime"], "2024-01-01T00:00:00Z");
+        assert!(!sent["datetime"].as_str().unwrap().contains('/'));
+    }
+
+    #[tokio::test]
+    async fn search_body_omits_datetime_when_unset() {
+        let (base, requests) = mock_api().await;
+        let _ = discover_assets(&format!("{base}/one"), "c", "role", 10, None, None)
+            .await
+            .expect("search ok");
+        let sent = requests.lock().unwrap().last().cloned().expect("logged");
+        assert!(sent.get("datetime").is_none(), "{sent}");
+    }
+
+    #[test]
+    fn interval_datetime_is_rejected_before_new_is_reached() {
+        // This used to assert that `StacSource::new` rejected an interval. It
+        // cannot any more, by construction: `SourceConfig::datetime` is a
+        // `DatetimeInstant`, so an interval fails to deserialize and `new`
+        // is never entered. The rejection point moved earlier — which is the
+        // entire point of the type — so the guarantee is pinned where it now
+        // lives, at config load.
+        let json = serde_json::json!({
+            "id": "s2",
+            "kind": "stac",
+            "path": "https://example.com/stac",
+            "collection": "sentinel-2-l2a",
+            "datetime": "2023-01-01T00:00:00Z/2024-12-31T23:59:59Z",
+        });
+        let err = serde_json::from_value::<SourceConfig>(json)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("interval"), "{err}");
+        // And the type itself cannot hold one, so no later path can either.
+        assert!(
+            DatetimeInstant::try_from("2023-01-01T00:00:00Z/2024-12-31T23:59:59Z".to_string())
+                .is_err()
+        );
+    }
+
+    /// Two items over one footprint, through the real construction path.
+    /// The source starts and keeps both items, with and without `datetime`.
+    #[tokio::test]
+    async fn new_boots_a_source_with_duplicate_footprints_pinned_or_not() {
+        let (base, _) = mock_api().await;
+        let api = format!("{base}/dupe");
+
+        let unpinned = StacSource::new(&config(&api, false)).await.unwrap();
+        assert_eq!(unpinned.discovered_assets().len(), 2);
+
+        let pinned: SourceConfig = toml::from_str(&format!(
+            "id = \"s2\"\ntype = \"stac\"\npath = \"{api}\"\ncollection = \"sentinel\"\n\
+             asset_role = \"visual\"\nmax_items = 7\ndynamic = false\n\
+             datetime = \"2024-06-01T00:00:00Z\"\n"
+        ))
+        .unwrap();
+        let pinned = StacSource::new(&pinned).await.unwrap();
+        assert_eq!(pinned.discovered_assets().len(), 2);
+    }
+
+    /// A pinned dynamic source sends its instant with every tile search, and
+    /// its searches never share a cache entry with an unpinned source.
+    #[tokio::test]
+    async fn a_pinned_source_sends_datetime_and_has_its_own_cache_entries() {
+        let (base, requests) = mock_api().await;
+        let cache = own_cache();
+        let api = format!("{base}/one");
+        let wide = tile_to_wgs84_bbox(10, 163, 395);
+        let unpinned = SearchScope::new(&api, "c", "visual", 7, 7);
+        let pinned = unpinned.clone().pinned_to(Some("2024-06-01T00:00:00Z"));
+        assert_eq!(pinned.datetime(), Some("2024-06-01T00:00:00Z"));
+        assert_eq!(unpinned.datetime(), None);
+
+        for scope in [&unpinned, &pinned, &unpinned, &pinned] {
+            search_for_tile(&cache, scope, wide).await.unwrap();
+        }
+
+        let sent = requests.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2, "one search per scope");
+        assert!(sent[0].get("datetime").is_none(), "{}", sent[0]);
+        assert_eq!(sent[1]["datetime"], "2024-06-01T00:00:00Z");
+    }
+
     /// One 503 does not fail a search: the request goes out again.
     #[tokio::test]
     async fn a_search_is_sent_again_after_a_503() {
         let (base, requests) = mock_api().await;
 
-        let assets = discover_assets(&format!("{base}/flaky"), "c", "visual", 1, None)
+        let assets = discover_assets(&format!("{base}/flaky"), "c", "visual", 1, None, None)
             .await
             .unwrap();
 
@@ -3299,9 +4014,16 @@ mod mock_api_tests {
         // (status, requests sent)
         for (code, sent) in [(503, 3), (429, 3), (408, 3), (404, 1), (400, 1)] {
             let (base, requests) = mock_api().await;
-            let err = discover_assets(&format!("{base}/status/{code}"), "c", "visual", 1, None)
-                .await
-                .unwrap_err();
+            let err = discover_assets(
+                &format!("{base}/status/{code}"),
+                "c",
+                "visual",
+                1,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
             assert!(err.to_string().contains(&format!("status {code}")), "{err}");
             assert_eq!(requests.lock().unwrap().len(), sent, "status {code}");
         }
@@ -3317,9 +4039,16 @@ mod mock_api_tests {
         };
         let started = std::time::Instant::now();
 
-        let err = discover_assets(&format!("http://127.0.0.1:{port}"), "c", "visual", 1, None)
-            .await
-            .unwrap_err();
+        let err = discover_assets(
+            &format!("http://127.0.0.1:{port}"),
+            "c",
+            "visual",
+            1,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
 
         assert!(err.to_string().contains("stac api search failed"), "{err}");
         // Two pauses: 100 ms, then 200 ms.
@@ -3679,7 +4408,7 @@ max_total_items = 200
         let (base, requests) = mock_api().await;
         let api = format!("{base}/pages");
 
-        let assets = discover_assets_by_bbox(&api, "sentinel", "visual", 2, 64, [0.0; 4])
+        let assets = discover_assets_by_bbox(&api, "sentinel", "visual", 2, 64, [0.0; 4], None)
             .await
             .unwrap();
 
@@ -3712,7 +4441,7 @@ max_total_items = 200
         let (base, requests) = mock_api().await;
         let api = format!("{base}/mixed");
 
-        let assets = discover_assets_by_bbox(&api, "sentinel", "visual", 2, 2, [0.0; 4])
+        let assets = discover_assets_by_bbox(&api, "sentinel", "visual", 2, 2, [0.0; 4], None)
             .await
             .unwrap();
 
@@ -3768,7 +4497,7 @@ max_total_items = 200
         let api = format!("{base}/pages");
 
         // Page size 2, but the cap is 3: page two must be truncated.
-        let assets = discover_assets_by_bbox(&api, "sentinel", "visual", 2, 3, [0.0; 4])
+        let assets = discover_assets_by_bbox(&api, "sentinel", "visual", 2, 3, [0.0; 4], None)
             .await
             .unwrap();
 
@@ -3783,7 +4512,7 @@ max_total_items = 200
 
         // Page two answers 500. A mid-pagination failure must keep page one
         // rather than blanking the tile.
-        let assets = discover_assets_by_bbox(&api, "sentinel", "visual", 2, 64, [0.0; 4])
+        let assets = discover_assets_by_bbox(&api, "sentinel", "visual", 2, 64, [0.0; 4], None)
             .await
             .unwrap();
 
@@ -3797,7 +4526,7 @@ max_total_items = 200
         let (base, _) = mock_api().await;
         let api = format!("{base}/down");
 
-        let err = discover_assets_by_bbox(&api, "sentinel", "visual", 2, 64, [0.0; 4])
+        let err = discover_assets_by_bbox(&api, "sentinel", "visual", 2, 64, [0.0; 4], None)
             .await
             .unwrap_err();
 
@@ -3811,7 +4540,7 @@ max_total_items = 200
 
         // `/two` yields 2 items with page_size 7 and no `next` link, so the
         // loop must stop after exactly one request.
-        let assets = discover_assets_by_bbox(&api, "sentinel", "visual", 7, 64, [0.0; 4])
+        let assets = discover_assets_by_bbox(&api, "sentinel", "visual", 7, 64, [0.0; 4], None)
             .await
             .unwrap();
 

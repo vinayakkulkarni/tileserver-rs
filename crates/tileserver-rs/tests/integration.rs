@@ -336,6 +336,7 @@ mod mlt_mbtiles_tests {
             mosaic_max_assets: 8,
             search_bbox_pad: 0.0,
             stac_bbox: None,
+            datetime: None,
             pixel_selection: tileserver_rs::config::PixelSelectionMethod::First,
             tile_path_template: None,
             tms: false,

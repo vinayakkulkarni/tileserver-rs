@@ -789,6 +789,14 @@ pub static CONFIG_SCHEMA: &[ConfigSectionSchema] = &[
                 enum_values: None,
             },
             ConfigFieldSchema {
+                key: "datetime",
+                field_type: "String",
+                default: None,
+                description: "RFC 3339 instant (no interval) sent as the STAC datetime filter with every search. Use it to pin a time-series collection to one time step (STAC sources only).",
+                optional: true,
+                enum_values: None,
+            },
+            ConfigFieldSchema {
                 key: "mosaic_max_assets",
                 field_type: "usize",
                 default: Some("0"),
