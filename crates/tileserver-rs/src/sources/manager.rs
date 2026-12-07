@@ -536,35 +536,171 @@ impl SourceManager {
 
         let started = std::time::Instant::now();
         let format = source.format();
-        let any = source.as_ref().as_any();
+        // Classify once. Deciding before the cache wrapper matters: `get_tile`
+        // already does cache, preset and metrics, so delegating to it from
+        // inside this wrapper would run all three twice.
+        //
+        // The classification runs in its own scope because `&dyn Any` is not
+        // `Send` (`dyn Any` carries no `Sync` bound), so it must not be alive
+        // across an `.await` in an axum handler future. Only the `Copy` enum
+        // leaves this block.
+        #[derive(Clone, Copy)]
+        enum Kind {
+            Cog,
+            #[cfg(feature = "dem")]
+            Dem,
+            #[cfg(feature = "postgres")]
+            OutDb,
+            Other,
+        }
 
-        if let Some(cog) = any.downcast_ref::<CogSource>() {
-            let resample = resampling.unwrap_or(cog.resampling());
-            let result = cog
-                .get_tile_with_resampling(z, x, y, tile_size, resample)
-                .await;
-            record_uncached(id, format, z, x, y, started, &result);
-            return result;
-        }
-        #[cfg(feature = "dem")]
-        if let Some(dem) = any.downcast_ref::<crate::sources::dem::DemSource>() {
-            let result = dem.get_tile_sized(z, x, y, tile_size).await;
-            record_uncached(id, format, z, x, y, started, &result);
-            return result;
-        }
-        #[cfg(feature = "postgres")]
-        if let Some(outdb) = any.downcast_ref::<PostgresOutDbRasterSource>() {
-            let result = outdb
-                .get_tile_with_params(z, x, y, tile_size, resampling, query_params)
-                .await;
-            record_uncached(id, format, z, x, y, started, &result);
-            return result;
-        }
+        let kind = {
+            let any = source.as_ref().as_any();
+            if any.is::<CogSource>() {
+                Kind::Cog
+            } else {
+                #[cfg(feature = "dem")]
+                if any.is::<crate::sources::dem::DemSource>() {
+                    Kind::Dem
+                } else {
+                    #[cfg(feature = "postgres")]
+                    if any.is::<PostgresOutDbRasterSource>() {
+                        Kind::OutDb
+                    } else {
+                        Kind::Other
+                    }
+                    #[cfg(not(feature = "postgres"))]
+                    Kind::Other
+                }
+                #[cfg(not(feature = "dem"))]
+                {
+                    #[cfg(feature = "postgres")]
+                    if any.is::<PostgresOutDbRasterSource>() {
+                        Kind::OutDb
+                    } else {
+                        Kind::Other
+                    }
+                    #[cfg(not(feature = "postgres"))]
+                    Kind::Other
+                }
+            }
+        };
+
         #[cfg(not(feature = "postgres"))]
         let _ = query_params;
-        // Any other source: the standard path, which uses the global tile
-        // cache and records the request.
-        self.get_tile(id, z, x, y).await
+
+        if matches!(kind, Kind::Other) {
+            // Vector and anything else: the standard path owns cache, preset
+            // and metrics.
+            return self.get_tile(id, z, x, y).await;
+        }
+
+        // A raster tile is deterministic in `(source_id, z, x, y, encoding,
+        // filter)` for a given render configuration, exactly like a vector
+        // tile, so the same global cache and the same key apply.
+        //
+        // That configuration is the caveat. `tile_size` is fixed at 256 by the
+        // tile route, but `resampling` is client-controlled (`?resampling=`),
+        // and out-db rasters additionally take the query string as SQL
+        // parameters. Neither is a component of `TileCacheKey`, so the key
+        // cannot tell a nearest render from a cubic one; caching both under
+        // one key would serve the wrong bytes.
+        //
+        // Extending the public key type would fix that at the root, but it is a
+        // breaking change to `tileserver_rs::cache::TileCacheKey`, so instead
+        // this caches only the canonical render and lets requests varying those
+        // inputs bypass the source-level cache. They stay covered one level up:
+        // the route cache keys on `request_variant`, a hash of the whole sorted
+        // query string, so its `?resampling=cubic` entry can never serve a
+        // `?resampling=nearest` request.
+        let params_present = query_params
+            .as_ref()
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|query| !query.is_empty());
+
+        #[cfg(feature = "postgres")]
+        let params_vary = matches!(kind, Kind::OutDb) && params_present;
+        #[cfg(not(feature = "postgres"))]
+        let params_vary = {
+            let _ = params_present;
+            false
+        };
+
+        let canonical = tile_size == 256 && resampling.is_none() && !params_vary;
+
+        let cache_key =
+            (self.global_cache.is_some() && canonical).then(|| crate::cache::TileCacheKey {
+                source_id: id.into(),
+                z,
+                x,
+                y,
+                encoding: crate::sources::TileCompression::None,
+                filter: self.preset_hash(id),
+            });
+
+        if let (Some(cache), Some(key)) = (&self.global_cache, cache_key.as_ref())
+            && let Some(cached) = cache.get(key).await
+        {
+            crate::metrics::cache_hit_recorded(id);
+            crate::metrics::tile_request_recorded(crate::metrics::TileEvent {
+                source: id,
+                format,
+                z,
+                x,
+                y,
+                bytes: cached.data.len(),
+                duration: started.elapsed(),
+                outcome: crate::metrics::TileOutcome::Hit,
+            });
+            return Ok(Some(cached));
+        }
+        if self.global_cache.is_some() && canonical {
+            crate::metrics::cache_miss_recorded(id);
+        }
+
+        let rendered = match kind {
+            Kind::Cog => {
+                let cog = source
+                    .as_ref()
+                    .as_any()
+                    .downcast_ref::<CogSource>()
+                    .expect("Kind::Cog implies a CogSource");
+                let resample = resampling.unwrap_or(cog.resampling());
+                cog.get_tile_with_resampling(z, x, y, tile_size, resample)
+                    .await
+            }
+            #[cfg(feature = "dem")]
+            Kind::Dem => {
+                let dem = source
+                    .as_ref()
+                    .as_any()
+                    .downcast_ref::<crate::sources::dem::DemSource>()
+                    .expect("Kind::Dem implies a DemSource");
+                dem.get_tile_sized(z, x, y, tile_size).await
+            }
+            #[cfg(feature = "postgres")]
+            Kind::OutDb => {
+                let outdb = source
+                    .as_ref()
+                    .as_any()
+                    .downcast_ref::<PostgresOutDbRasterSource>()
+                    .expect("Kind::OutDb implies a PostgresOutDbRasterSource");
+                outdb
+                    .get_tile_with_params(z, x, y, tile_size, resampling, query_params)
+                    .await
+            }
+            Kind::Other => self.get_tile(id, z, x, y).await,
+        };
+
+        record_uncached(id, format, z, x, y, started, &rendered);
+        let tile = rendered?;
+
+        if let (Some(cache), Some(key)) = (&self.global_cache, cache_key)
+            && let Some(ref tile) = tile
+        {
+            cache.insert(key, tile.clone()).await;
+        }
+        Ok(tile)
     }
 
     #[cfg(all(feature = "postgres", feature = "raster"))]
@@ -1341,6 +1477,8 @@ mod tests {
             asset_role: "visual".to_string(),
             dynamic: false,
             max_items: 100,
+            max_total_items: None,
+            mosaic_max_assets: 8,
             stac_bbox: None,
             pixel_selection: crate::config::PixelSelectionMethod::First,
             tile_path_template: None,
@@ -1493,5 +1631,194 @@ mod tests {
         );
         let mgr = SourceManager::from_sources(map);
         assert!(!mgr.is_outdb_raster_source("mock"));
+    }
+
+    // -------- raster-path caching --------
+    //
+    // The raster dispatch used to bypass `global_cache` entirely, so a
+    // `cog`/`dem` source was recomputed (warp + read + encode, plus remote
+    // range-reads) on every request even with `[cache]` enabled.  These tests
+    // pin the new behaviour: the raster path consults and populates the same
+    // global cache as the vector path, and never caches a `None`.
+
+    /// A raster tile source that counts how many times `get_tile` ran, so a
+    /// cache hit is observable as "the source was not consulted again".
+    #[cfg(feature = "raster")]
+    struct CountingRasterSource {
+        meta: TileMetadata,
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[cfg(feature = "raster")]
+    #[async_trait]
+    impl TileSource for CountingRasterSource {
+        async fn get_tile(
+            &self,
+            _z: u8,
+            _x: u32,
+            _y: u32,
+        ) -> crate::error::Result<Option<TileData>> {
+            use std::sync::atomic::Ordering;
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(TileData {
+                data: Bytes::from_static(b"mock-raster-png"),
+                format: TileFormat::Png,
+                compression: TileCompression::None,
+            }))
+        }
+        fn metadata(&self) -> &TileMetadata {
+            &self.meta
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    #[cfg(feature = "raster")]
+    fn counting_raster_source(
+        id: &str,
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Arc<dyn TileSource> {
+        Arc::new(CountingRasterSource {
+            meta: TileMetadata {
+                id: id.to_string(),
+                name: id.to_string(),
+                description: None,
+                attribution: None,
+                format: TileFormat::Png,
+                minzoom: 0,
+                maxzoom: 14,
+                bounds: None,
+                center: None,
+                vector_layers: None,
+            },
+            calls,
+        })
+    }
+
+    /// Second request for the same raster tile must be served from the cache:
+    /// the source is consulted once, and the returned bytes are identical.
+    #[cfg(feature = "raster")]
+    #[tokio::test]
+    async fn raster_tile_with_cache_served_from_cache_on_second_call() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut map = HashMap::new();
+        map.insert(
+            "cog-c".to_string(),
+            counting_raster_source("cog-c", calls.clone()),
+        );
+        let cache = Arc::new(crate::cache::TileCache::new(4, 3600));
+        let mgr = SourceManager::from_sources(map).with_cache(cache);
+
+        let first = mgr
+            .get_raster_tile_with_params("cog-c", 5, 1, 1, 256, None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.data.as_ref(), b"mock-raster-png");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "first call must hit the source"
+        );
+
+        let second = mgr
+            .get_raster_tile_with_params("cog-c", 5, 1, 1, 256, None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.data.as_ref(), b"mock-raster-png");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "second call must be served from the cache, not the source"
+        );
+    }
+
+    /// A different `(z, x, y)` is a different key and must miss.
+    #[cfg(feature = "raster")]
+    #[tokio::test]
+    async fn raster_tile_different_coords_do_not_share_a_cache_entry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut map = HashMap::new();
+        map.insert(
+            "cog-d".to_string(),
+            counting_raster_source("cog-d", calls.clone()),
+        );
+        let cache = Arc::new(crate::cache::TileCache::new(4, 3600));
+        let mgr = SourceManager::from_sources(map).with_cache(cache);
+
+        mgr.get_raster_tile_with_params("cog-d", 5, 1, 1, 256, None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        mgr.get_raster_tile_with_params("cog-d", 5, 1, 2, 256, None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "distinct tiles must each hit the source"
+        );
+    }
+
+    /// Without a cache configured the raster path must still work (no
+    /// regression for the default deployment) and consult the source every
+    /// time.
+    #[cfg(feature = "raster")]
+    #[tokio::test]
+    async fn raster_tile_without_cache_always_consults_source() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut map = HashMap::new();
+        map.insert(
+            "cog-n".to_string(),
+            counting_raster_source("cog-n", calls.clone()),
+        );
+        let mgr = SourceManager::from_sources(map);
+
+        mgr.get_raster_tile_with_params("cog-n", 5, 1, 1, 256, None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        mgr.get_raster_tile_with_params("cog-n", 5, 1, 1, 256, None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "no cache means no short-circuit"
+        );
+    }
+
+    /// A `None` tile must not be cached: the key stays absent so a source that
+    /// later gains coverage at those coords is not permanently shadowed.
+    #[cfg(feature = "raster")]
+    #[tokio::test]
+    async fn raster_tile_none_via_cache_does_not_pollute_cache() {
+        let mut map = HashMap::new();
+        map.insert("cog-empty".to_string(), none_source("cog-empty"));
+        let cache = Arc::new(crate::cache::TileCache::new(4, 3600));
+        let mgr = SourceManager::from_sources(map).with_cache(cache.clone());
+
+        let result = mgr
+            .get_raster_tile_with_params("cog-empty", 2, 1, 1, 256, None, None)
+            .await
+            .unwrap();
+        assert!(result.is_none());
+
+        let key = crate::cache::TileCacheKey {
+            source_id: "cog-empty".into(),
+            z: 2,
+            x: 1,
+            y: 1,
+            encoding: crate::sources::TileCompression::None,
+            filter: 0,
+        };
+        assert!(cache.get(&key).await.is_none(), "None must not be cached");
     }
 }

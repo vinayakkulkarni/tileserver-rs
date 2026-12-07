@@ -1,14 +1,13 @@
 //! Coalesced STAC bbox-search cache.
 //!
 //! A dynamic STAC source issues one `/search` per requested tile. A single
-//! map viewport is tens of tiles sharing a near-identical WGS-84 bbox, so a
-//! fast pan or zoom-out fires a burst of concurrent searches at the upstream
-//! API. Real endpoints treat that as abuse and start refusing connections:
-//! every tile in the viewport then stalls through its retries and the browser
-//! reports the service as unreachable.
+//! map viewport is tens of tiles, so a fast pan or zoom-out fires a burst of
+//! concurrent searches at the upstream API. Real endpoints treat that as abuse
+//! and start refusing connections: every tile in the viewport then stalls
+//! through its retries and the browser reports the service as unreachable.
 //!
-//! This module collapses that burst. Searches are keyed by the exact search
-//! parameters (api, collection, role, caps, snapped bbox), and:
+//! This module collapses that burst. Searches are keyed by the parameters that
+//! change the upstream result (see [`SearchScope`]) plus the bbox, and:
 //!
 //! - **Single-flight**: concurrent callers for the same key await one in-flight
 //!   upstream request instead of each issuing their own.
@@ -22,9 +21,20 @@
 //! follower retries from the beginning, becoming the new leader. A hand-rolled
 //! implementation has to reproduce that correctly or followers hang forever.
 //!
+//! # Two kinds of key
+//!
+//! A tile that is smaller than one grid cell ([`STAC_BBOX_KEY_GRID`]) shares
+//! its cell with its neighbours, so the caller searches the whole cell
+//! ([`grid_aligned_bbox`]) once and each tile then keeps the assets that touch
+//! it. That is only correct when the cell result is complete
+//! ([`SearchOutcome::complete`]): a result that the item limit cut off can miss
+//! the items one tile needs. For such a source the caller searches the exact
+//! tile bbox instead, and [`SearchCache::mark_cells_truncated`] makes later
+//! tiles skip the cell search for a while.
+//!
 //! The cache is process-global and bounded by entry count and TTL. It holds
-//! only the discovered asset list (stable metadata), never tile pixels, so its
-//! footprint is small and its entries are cheap to clone.
+//! only the discovered asset list (stable metadata), never tile pixels, and a
+//! hit hands out an `Arc`, so reuse copies nothing.
 //!
 //! # Errors are not cached
 //!
@@ -56,55 +66,113 @@ const DEFAULT_TTL_SECONDS: u64 = 10;
 /// tile cache — each entry is a handful of asset metadata records.
 const DEFAULT_MAX_ENTRIES: u64 = 512;
 
-/// Coarse grid the query bbox is snapped to before it becomes part of a key.
+/// How long a source stays marked as "cell searches come back cut off".
 ///
-/// STAC search is a bbox query, so near-identical boxes return the same items.
-/// Snapping to a coarse grid lets them share one upstream call. 0.05° is small
-/// relative to a z10 tile (~0.35° wide) yet coarse enough to merge a cluster,
-/// and it far exceeds the sub-metre differences between neighbouring tiles.
+/// A cut-off cell search is wasted work: the tile then needs an exact search
+/// as well. The mark makes later tiles skip the cell search, so a source whose
+/// cells always hold more items than its limit (an unpinned time series) pays
+/// one extra search per this period, not one per cell.
+const TRUNCATED_MARK_SECONDS: u64 = 300;
+
+/// Upper bound on marked sources. One entry per distinct source query.
+const TRUNCATED_MARK_MAX_ENTRIES: u64 = 256;
+
+/// Size of the grid cell that small tiles share one search for, in degrees.
+///
+/// A tile narrower than this (z13 and above) shares the cell with its
+/// neighbours. A wider tile gets no benefit from a cell search, so it is
+/// searched by its exact bbox.
 pub const STAC_BBOX_KEY_GRID: f64 = 0.05;
 
-/// Identity of one upstream bbox search.
+/// The parameters of one source's catalogue query, without the bbox.
 ///
-/// A struct, not a `format!`-built `String`: this is constructed on every tile
-/// request, and formatting four floats plus three strings into a heap `String`
-/// per tile is pure allocation churn. Here the variable-length parts are
-/// `Arc<str>`, so cloning a key is a pointer bump, and the bbox is compared as
-/// raw bits rather than parsed back out of text.
+/// Every field changes the upstream result, so every field is part of the
+/// cache key: two sources that differ in any of them never share an entry.
 ///
-/// The fields are exactly the ones that change the upstream result: the API
-/// root, collection, asset role, page cap, and the snapped bbox.
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub struct SearchKey {
+/// Build it once per source and clone it per tile. The variable-length parts
+/// are `Arc<str>`, so a clone is a few pointer bumps and no allocation.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SearchScope {
     api_url: Arc<str>,
     collection: Arc<str>,
     asset_role: Arc<str>,
     max_items: usize,
-    /// Snapped `[west, south, east, north]`, each as `f64::to_bits`.
-    bbox_bits: [u64; 4],
+    max_total_items: usize,
 }
 
-impl SearchKey {
-    /// Build a key for a bbox search.
-    ///
-    /// The bbox is aligned outward via [`grid_aligned_bbox`], so the key
-    /// identifies exactly the box the caller must send upstream. Callers go
-    /// through [`grid_aligned_bbox`] themselves to obtain that box — the
-    /// alignment is idempotent, so doing it twice is free and consistent.
+impl SearchScope {
+    /// Describe a source's catalogue query.
     #[must_use]
     pub fn new(
         api_url: &str,
         collection: &str,
         asset_role: &str,
         max_items: usize,
-        bbox: [f64; 4],
+        max_total_items: usize,
     ) -> Self {
         Self {
             api_url: Arc::from(api_url),
             collection: Arc::from(collection),
             asset_role: Arc::from(asset_role),
             max_items,
-            bbox_bits: grid_aligned_bbox(bbox).map(bits),
+            max_total_items,
+        }
+    }
+
+    /// STAC API root URL.
+    #[must_use]
+    pub fn api_url(&self) -> &str {
+        &self.api_url
+    }
+
+    /// Collection id.
+    #[must_use]
+    pub fn collection(&self) -> &str {
+        &self.collection
+    }
+
+    /// Asset role to pick from each item.
+    #[must_use]
+    pub fn asset_role(&self) -> &str {
+        &self.asset_role
+    }
+
+    /// Page size of one request.
+    #[must_use]
+    pub fn max_items(&self) -> usize {
+        self.max_items
+    }
+
+    /// Upper bound on items across all pages.
+    #[must_use]
+    pub fn max_total_items(&self) -> usize {
+        self.max_total_items
+    }
+}
+
+/// Identity of one upstream bbox search: a [`SearchScope`] and a bbox.
+///
+/// A struct, not a `format!`-built `String`: this is constructed on every tile
+/// request, and the bbox is compared as raw bits rather than parsed back out
+/// of text.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct SearchKey {
+    scope: SearchScope,
+    /// `[west, south, east, north]`, each as `f64::to_bits`.
+    bbox_bits: [u64; 4],
+}
+
+impl SearchKey {
+    /// Build the key for a search of exactly `bbox`.
+    ///
+    /// The bbox is used as given. To share a search between the tiles of one
+    /// grid cell, pass the box from [`grid_aligned_bbox`] here and send that
+    /// same box upstream.
+    #[must_use]
+    pub fn new(scope: &SearchScope, bbox: [f64; 4]) -> Self {
+        Self {
+            scope: scope.clone(),
+            bbox_bits: bbox.map(bits),
         }
     }
 }
@@ -112,13 +180,21 @@ impl SearchKey {
 impl fmt::Debug for SearchKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SearchKey")
-            .field("api_url", &self.api_url)
-            .field("collection", &self.collection)
-            .field("asset_role", &self.asset_role)
-            .field("max_items", &self.max_items)
+            .field("scope", &self.scope)
             .field("bbox", &self.bbox_bits.map(f64::from_bits))
             .finish()
     }
+}
+
+/// The result of one upstream bbox search.
+#[derive(Debug)]
+pub struct SearchOutcome {
+    /// Assets in the order the catalogue returned them.
+    pub assets: Vec<StacAsset>,
+    /// `true` when the catalogue has no more items for the bbox than
+    /// `assets` holds. `false` when the item limit, the page limit, the time
+    /// budget or a failed page cut the result off, or when that is not known.
+    pub complete: bool,
 }
 
 /// Align a bbox outward to the search grid.
@@ -128,12 +204,6 @@ impl fmt::Debug for SearchKey {
 /// search run on it cannot drop an asset that touches the original edge.
 /// `round` would be wrong here: it can move an edge inward and lose an asset
 /// that only covers the strip between the tile's bbox and the rounded edge.
-///
-/// This is the single definition of "which bbox does a key stand for". The
-/// key and the upstream query must both use it — see
-/// [`SearchKey::new`] and `discover_assets_by_bbox`. Snapping only in the key
-/// (the previous behaviour) let one tile's result serve a neighbour, because
-/// at z13+ a tile is smaller than one grid cell and neighbours share a key.
 ///
 /// Non-finite values are passed through untouched; [`bits`] collapses them.
 #[must_use]
@@ -154,7 +224,18 @@ pub fn grid_aligned_bbox(bbox: [f64; 4]) -> [f64; 4] {
     ]
 }
 
-/// Bits of an already-grid-aligned coordinate.
+/// Whether a bbox is small enough to share a grid cell with its neighbours.
+///
+/// A box at least one cell wide or tall aligns to a box that is nearly its
+/// own, which no other tile shares, so a cell search would gain nothing.
+#[must_use]
+pub fn shares_a_grid_cell(bbox: [f64; 4]) -> bool {
+    bbox.iter().all(|v| v.is_finite())
+        && bbox[2] - bbox[0] < STAC_BBOX_KEY_GRID
+        && bbox[3] - bbox[1] < STAC_BBOX_KEY_GRID
+}
+
+/// Bits of a bbox coordinate, for the key.
 ///
 /// `to_bits` makes two details load-bearing, so both are handled here rather
 /// than left to chance:
@@ -168,14 +249,15 @@ fn bits(v: f64) -> u64 {
     if !v.is_finite() {
         return u64::MAX;
     }
-    // `+ 0.0` turns `-0.0` into `0.0` without disturbing any other value.
     (v + 0.0).to_bits()
 }
 
 /// Process-global cache of coalesced STAC bbox searches.
 #[derive(Clone)]
 pub struct SearchCache {
-    cache: Cache<SearchKey, Vec<StacAsset>>,
+    searches: Cache<SearchKey, Arc<SearchOutcome>>,
+    /// Sources whose cell searches come back cut off.
+    truncated: Cache<SearchScope, ()>,
 }
 
 static GLOBAL: OnceLock<SearchCache> = OnceLock::new();
@@ -196,11 +278,15 @@ impl Default for SearchCache {
 }
 
 impl SearchCache {
-    fn new(ttl: Duration, max_entries: u64) -> Self {
+    pub(crate) fn new(ttl: Duration, max_entries: u64) -> Self {
         Self {
-            cache: Cache::builder()
+            searches: Cache::builder()
                 .max_capacity(max_entries)
                 .time_to_live(ttl)
+                .build(),
+            truncated: Cache::builder()
+                .max_capacity(TRUNCATED_MARK_MAX_ENTRIES)
+                .time_to_live(Duration::from_secs(TRUNCATED_MARK_SECONDS))
                 .build(),
         }
     }
@@ -223,21 +309,35 @@ impl SearchCache {
         &self,
         key: SearchKey,
         search: F,
-    ) -> std::result::Result<Vec<StacAsset>, Arc<TileServerError>>
+    ) -> std::result::Result<Arc<SearchOutcome>, Arc<TileServerError>>
     where
         F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = std::result::Result<Vec<StacAsset>, TileServerError>>,
+        Fut: std::future::Future<Output = std::result::Result<SearchOutcome, TileServerError>>,
     {
-        self.cache.try_get_with(key, search()).await
+        let search = search();
+        self.searches
+            .try_get_with(key, async move { search.await.map(Arc::new) })
+            .await
     }
 
-    /// Number of cached entries. Test helper.
+    /// Whether a recent cell search of this source came back cut off.
+    #[must_use]
+    pub fn cells_are_truncated(&self, scope: &SearchScope) -> bool {
+        self.truncated.contains_key(scope)
+    }
+
+    /// Record that a cell search of this source came back cut off.
+    pub async fn mark_cells_truncated(&self, scope: &SearchScope) {
+        self.truncated.insert(scope.clone(), ()).await;
+    }
+
+    /// Number of cached searches. Test helper.
     #[must_use]
     pub fn len(&self) -> usize {
-        usize::try_from(self.cache.entry_count()).unwrap_or(usize::MAX)
+        usize::try_from(self.searches.entry_count()).unwrap_or(usize::MAX)
     }
 
-    /// Whether the cache holds no entries. Test helper.
+    /// Whether the cache holds no searches. Test helper.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -245,13 +345,15 @@ impl SearchCache {
 
     /// Remove every entry, so tests do not observe each other. Test helper.
     pub fn clear(&self) {
-        self.cache.invalidate_all();
+        self.searches.invalidate_all();
+        self.truncated.invalidate_all();
     }
 
     /// Let moka finish outstanding bookkeeping (eviction, insertion). Test
     /// helper: `entry_count` is an estimate until pending tasks run.
     pub async fn settle(&self) {
-        self.cache.run_pending_tasks().await;
+        self.searches.run_pending_tasks().await;
+        self.truncated.run_pending_tasks().await;
     }
 }
 
@@ -272,49 +374,54 @@ mod tests {
         }
     }
 
-    fn key(k: &str) -> SearchKey {
-        SearchKey::new(k, "c", "visual", 10, [0.0, 0.0, 1.0, 1.0])
+    fn found(id: &str) -> SearchOutcome {
+        SearchOutcome {
+            assets: vec![asset(id)],
+            complete: true,
+        }
     }
 
-    /// A follower must never be left waiting on a leader that was dropped.
-    ///
-    /// This is the regression test for the cancellation bug: the old
-    /// hand-rolled version kept a `broadcast` sender inside the abandoned
-    /// entry, so `recv().await` never returned and the follower hung for the
-    /// lifetime of the process. The timeout makes a regression fail loudly
-    /// instead of wedging the test suite.
+    fn scope(api: &str) -> SearchScope {
+        SearchScope::new(api, "c", "visual", 10, 10)
+    }
+
+    fn key(k: &str) -> SearchKey {
+        SearchKey::new(&scope(k), [0.0, 0.0, 1.0, 1.0])
+    }
+
+    /// The property a hand-rolled single-flight got wrong: if the leader is
+    /// dropped mid-flight, a follower must still get an answer.
     #[tokio::test]
     async fn dropped_leader_does_not_strand_followers() {
         let cache = SearchCache::new(Duration::from_secs(10), 64);
 
-        // Start a leader whose init future will never finish on its own.
         let leader = tokio::spawn({
             let cache = cache.clone();
             async move {
                 cache
                     .get_or_search(key("k"), || async {
                         tokio::time::sleep(Duration::from_secs(3600)).await;
-                        Ok(vec![asset("leader")])
+                        Ok(found("leader"))
                     })
                     .await
             }
         });
 
-        // Let the leader register its waiter before cancelling it.
         tokio::time::sleep(Duration::from_millis(50)).await;
         leader.abort();
         let _ = leader.await;
 
-        // A follower arriving after the abort must complete. moka hands
-        // leadership over rather than leaving a dead waiter behind.
         let follower = timeout(
             Duration::from_secs(5),
-            cache.get_or_search(key("k"), || async { Ok(vec![asset("follower")]) }),
+            cache.get_or_search(key("k"), || async { Ok(found("follower")) }),
         )
         .await;
 
         let result = follower.expect("follower must not hang after the leader is dropped");
-        assert_eq!(result.expect("follower should succeed").len(), 1);
+        assert_eq!(
+            result.expect("follower should succeed").assets[0].id,
+            "follower"
+        );
     }
 
     #[tokio::test]
@@ -330,9 +437,8 @@ mod tests {
                 cache
                     .get_or_search(key("k"), || async move {
                         calls.fetch_add(1, Ordering::SeqCst);
-                        // Give followers time to join while this is in flight.
                         tokio::time::sleep(Duration::from_millis(50)).await;
-                        Ok(vec![asset("a")])
+                        Ok(found("a"))
                     })
                     .await
             });
@@ -345,7 +451,7 @@ mod tests {
             "16 concurrent callers must issue exactly one upstream search"
         );
         for r in results {
-            assert_eq!(r.expect("all succeed").len(), 1);
+            assert_eq!(r.expect("all succeed").assets.len(), 1);
         }
     }
 
@@ -359,12 +465,27 @@ mod tests {
             cache
                 .get_or_search(key("k"), || async move {
                     calls.fetch_add(1, Ordering::SeqCst);
-                    Ok(vec![asset("a")])
+                    Ok(found("a"))
                 })
                 .await
                 .expect("ok");
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1, "TTL reuse must serve all");
+    }
+
+    /// A hit hands out the stored value, not a copy of the asset list.
+    #[tokio::test]
+    async fn a_hit_shares_the_stored_result() {
+        let cache = SearchCache::new(Duration::from_secs(10), 64);
+        let first = cache
+            .get_or_search(key("k"), || async { Ok(found("a")) })
+            .await
+            .expect("ok");
+        let second = cache
+            .get_or_search(key("k"), || async { Ok(found("never-run")) })
+            .await
+            .expect("ok");
+        assert!(Arc::ptr_eq(&first, &second));
     }
 
     #[tokio::test]
@@ -377,7 +498,7 @@ mod tests {
             cache
                 .get_or_search(key("k"), || async move {
                     calls.fetch_add(1, Ordering::SeqCst);
-                    Ok(vec![asset("a")])
+                    Ok(found("a"))
                 })
                 .await
                 .expect("ok");
@@ -395,8 +516,6 @@ mod tests {
         let cache = SearchCache::new(Duration::from_secs(10), 64);
         let calls = Arc::new(AtomicUsize::new(0));
 
-        // A burst of concurrent callers: one upstream attempt, and every
-        // waiter sees the error.
         let mut handles = Vec::new();
         for _ in 0..5 {
             let cache = cache.clone();
@@ -419,12 +538,10 @@ mod tests {
             assert!(err.to_string().contains("boom"), "{err}");
         }
 
-        // But the error is NOT cached: a later caller retries upstream. A
-        // transient failure must not poison the key for the whole TTL.
         cache
             .get_or_search(key("k"), || async {
                 calls.fetch_add(1, Ordering::SeqCst);
-                Ok(vec![asset("recovered")])
+                Ok(found("recovered"))
             })
             .await
             .expect("a retry after an error should reach upstream");
@@ -447,12 +564,11 @@ mod tests {
             cache
                 .get_or_search(key(&k), || async move {
                     calls.fetch_add(1, Ordering::SeqCst);
-                    Ok(vec![asset(&k)])
+                    Ok(found(&k))
                 })
                 .await
                 .expect("ok");
         }
-        // a, b, c distinct; the second "a" is a TTL hit.
         assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 
@@ -461,7 +577,7 @@ mod tests {
         let cache = SearchCache::new(Duration::from_secs(60), 4);
         for i in 0..64 {
             cache
-                .get_or_search(key(&format!("k{i}")), || async { Ok(vec![asset("a")]) })
+                .get_or_search(key(&format!("k{i}")), || async { Ok(found("a")) })
                 .await
                 .expect("ok");
         }
@@ -473,53 +589,87 @@ mod tests {
         );
     }
 
+    /// Every parameter that changes the upstream result is part of the key.
     #[test]
-    fn snapped_negative_zero_and_zero_share_a_key() {
-        // `to_bits` distinguishes -0.0 from 0.0; the key must not.
-        let a = SearchKey::new("api", "c", "r", 10, [-0.0, -0.0, 0.0, 0.0]);
-        let b = SearchKey::new("api", "c", "r", 10, [0.0, 0.0, -0.0, -0.0]);
+    fn keys_differ_when_any_search_parameter_differs() {
+        let bbox = [0.0, 0.0, 1.0, 1.0];
+        let base = SearchKey::new(&SearchScope::new("api", "c", "visual", 10, 10), bbox);
+        let same = SearchKey::new(&SearchScope::new("api", "c", "visual", 10, 10), bbox);
+        assert_eq!(base, same);
+
+        for other in [
+            SearchScope::new("api2", "c", "visual", 10, 10),
+            SearchScope::new("api", "c2", "visual", 10, 10),
+            SearchScope::new("api", "c", "data", 10, 10),
+            SearchScope::new("api", "c", "visual", 11, 11),
+            SearchScope::new("api", "c", "visual", 10, 64),
+        ] {
+            assert_ne!(base, SearchKey::new(&other, bbox), "{other:?}");
+        }
+        assert_ne!(
+            base,
+            SearchKey::new(
+                &SearchScope::new("api", "c", "visual", 10, 10),
+                [0.0, 0.0, 1.0, 2.0]
+            )
+        );
+    }
+
+    #[test]
+    fn negative_zero_and_zero_share_a_key() {
+        let s = scope("api");
+        let a = SearchKey::new(&s, [-0.0, -0.0, 0.0, 0.0]);
+        let b = SearchKey::new(&s, [0.0, 0.0, -0.0, -0.0]);
         assert_eq!(a, b);
     }
 
     #[test]
     fn non_finite_bbox_does_not_panic_and_is_stable() {
-        // A malformed bbox must produce a usable key, not a panic, and the
-        // same malformed input must key identically each time.
-        let a = SearchKey::new("api", "c", "r", 10, [f64::NAN, f64::INFINITY, 0.0, -1.0]);
-        let b = SearchKey::new("api", "c", "r", 10, [f64::NAN, f64::INFINITY, 0.0, -1.0]);
+        let s = scope("api");
+        let a = SearchKey::new(&s, [f64::NAN, f64::INFINITY, 0.0, -1.0]);
+        let b = SearchKey::new(&s, [f64::NAN, f64::INFINITY, 0.0, -1.0]);
         assert_eq!(a, b);
     }
 
+    /// Values computed by hand: 13.96 / 0.05 = 279.2 -> cell 279 -> 13.95;
+    /// 13.98 / 0.05 = 279.6 -> cell 280 -> 14.00; 44.06 -> 44.05; 44.08 -> 44.10.
     #[test]
-    fn bbox_is_snapped_to_the_grid() {
-        // Two boxes inside the same 0.05° cell must share a key.
-        let a = SearchKey::new("api", "c", "r", 10, [14.001, 49.901, 14.049, 49.949]);
-        let b = SearchKey::new("api", "c", "r", 10, [14.002, 49.902, 14.048, 49.948]);
-        assert_eq!(a, b);
+    fn grid_aligned_bbox_grows_to_the_cell_that_contains_it() {
+        let aligned = grid_aligned_bbox([13.96, 44.06, 13.98, 44.08]);
+        for (got, want) in aligned.iter().zip([13.95, 44.05, 14.0, 44.1]) {
+            assert!((got - want).abs() < 1e-9, "{aligned:?}");
+        }
+        assert_eq!(
+            grid_aligned_bbox(aligned),
+            aligned,
+            "aligning twice changes nothing"
+        );
+
+        let west = grid_aligned_bbox([-104.99, 39.74, -104.97, 39.76]);
+        for (got, want) in west.iter().zip([-105.0, 39.7, -104.95, 39.8]) {
+            assert!((got - want).abs() < 1e-9, "{west:?}");
+        }
     }
 
     #[test]
-    fn differing_parameters_produce_different_keys() {
-        let base = SearchKey::new("api", "c", "r", 10, [0.0, 0.0, 1.0, 1.0]);
-        assert_ne!(
-            base,
-            SearchKey::new("other", "c", "r", 10, [0.0, 0.0, 1.0, 1.0])
-        );
-        assert_ne!(
-            base,
-            SearchKey::new("api", "c2", "r", 10, [0.0, 0.0, 1.0, 1.0])
-        );
-        assert_ne!(
-            base,
-            SearchKey::new("api", "c", "r2", 10, [0.0, 0.0, 1.0, 1.0])
-        );
-        assert_ne!(
-            base,
-            SearchKey::new("api", "c", "r", 11, [0.0, 0.0, 1.0, 1.0])
-        );
-        assert_ne!(
-            base,
-            SearchKey::new("api", "c", "r", 10, [0.0, 0.0, 1.0, 2.0])
-        );
+    fn only_a_bbox_smaller_than_one_cell_shares_a_cell() {
+        assert!(shares_a_grid_cell([0.0, 0.0, 0.04, 0.04]));
+        assert!(!shares_a_grid_cell([0.0, 0.0, 0.05, 0.04]), "one cell wide");
+        assert!(!shares_a_grid_cell([0.0, 0.0, 0.04, 0.05]), "one cell tall");
+        assert!(!shares_a_grid_cell([0.0, 0.0, 0.35, 0.35]), "a z10 tile");
+        assert!(!shares_a_grid_cell([f64::NAN, 0.0, 0.01, 0.01]));
+    }
+
+    #[tokio::test]
+    async fn truncated_mark_is_per_source() {
+        let cache = SearchCache::new(Duration::from_secs(10), 64);
+        let dense = scope("dense");
+        let sparse = scope("sparse");
+        assert!(!cache.cells_are_truncated(&dense));
+
+        cache.mark_cells_truncated(&dense).await;
+
+        assert!(cache.cells_are_truncated(&dense));
+        assert!(!cache.cells_are_truncated(&sparse));
     }
 }

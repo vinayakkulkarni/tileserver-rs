@@ -976,8 +976,58 @@ pub struct SourceConfig {
     pub asset_role: String,
     #[serde(default)]
     pub dynamic: bool,
+    /// Page size for each STAC `/search` request (the `limit` sent on the wire).
     #[serde(default = "default_stac_max_items")]
     pub max_items: usize,
+    /// Upper bound on the TOTAL number of STAC items fetched per tile across
+    /// all pages. Unset (the default) means **exactly one request**: the cap
+    /// resolves to [`Self::max_items`], so a config that only sets `max_items`
+    /// behaves as it always has.
+    ///
+    /// Set it ABOVE `max_items` to opt into pagination. The dynamic path then
+    /// follows `links[rel="next"]` until the bbox is exhausted or this cap is
+    /// hit, so dense spatial-grid collections fill a tile completely instead of
+    /// rendering only the first page's footprints. That costs one sequential
+    /// request per page and one remote COG open per item, so it is opt-in
+    /// rather than the default: a time-series collection (Sentinel-2) matches
+    /// 64+ items for every tile z8-z14, which turned one request into thirteen
+    /// and made a tile ~9x slower.
+    #[serde(default)]
+    pub max_total_items: Option<usize>,
+    /// Hard cap on how many STAC assets a SINGLE tile may composite into one
+    /// mosaic. Distinct from `max_items`, which bounds how many items a tile
+    /// *fetches*: this bounds how many of them are *opened and rendered* at
+    /// once.
+    ///
+    /// Why it exists: every open COG handle is charged an estimated 16 MiB
+    /// against the dataset-cache byte budget, so a 256 MiB budget retains
+    /// roughly 16 handles. A low-zoom tile spans a continent of supercells x
+    /// years -- one z6 `io-lulc` tile matches 32 items (4 cells x 8 years) --
+    /// so the whole set is rendered concurrently by `composite_mosaic`.
+    ///
+    /// Budget exhaustion does NOT blank the tile: `acquire_with_reclaim`
+    /// reclaims idle pools, waits briefly for a returned handle, then falls
+    /// back to an uncounted one-shot open bounded by a cache-wide semaphore.
+    /// The tile renders either way. What the cap buys is therefore latency and
+    /// handle pressure, not correctness: assets past the budget each pay the
+    /// one-shot wait and a fresh open on EVERY tile request rather than being
+    /// reused, so a wide fan-out makes tail latency unpredictable and churns
+    /// the budget.
+    ///
+    /// Assets are chosen by overlap with the tile, so the cap keeps the most
+    /// relevant contributors. Selection order is not paint order: the kept
+    /// assets are handed to the composite in the collection's own order, so
+    /// `pixel_selection = "first"` still resolves ties the way it did before.
+    ///
+    /// Note that the cap ranks by overlap only. With `pixel_selection =
+    /// "lowest_cloud_cover"` a scene with poor overlap but the clearest pixels
+    /// can therefore be dropped; raise the cap if that matters.
+    ///
+    /// Defaults to `0` (uncapped), so upgrading never changes an existing
+    /// mosaic's output. `8` is a reasonable starting point if you want to
+    /// bound the fan-out.
+    #[serde(default = "default_stac_mosaic_max_assets")]
+    pub mosaic_max_assets: usize,
     /// Optional WGS-84 bounding box `[west, south, east, north]` used to scope
     /// Phase 1 static discovery AND to override the merged item bounds exposed
     /// to clients. Essential when a global STAC collection would otherwise
@@ -1134,6 +1184,12 @@ fn default_stac_asset_role() -> String {
 
 fn default_stac_max_items() -> usize {
     100
+}
+
+fn default_stac_mosaic_max_assets() -> usize {
+    // Uncapped by default: enabling a cap by default would silently change the
+    // output of every existing STAC mosaic on upgrade.
+    0
 }
 
 #[cfg(feature = "dem")]
@@ -1935,6 +1991,69 @@ mod tests {
         assert_eq!(c.br_quality, 5);
         assert_eq!(c.zstd_level, 3);
         assert!(!c.minimal_recompression);
+    }
+
+    // `type = "stac"` only parses when the `stac` feature is enabled
+    // (`SourceType::Stac` is behind `#[cfg(feature = "stac")]`). Without this
+    // gate the test panics under the coverage matrix, which builds each group
+    // with `--no-default-features`.
+    #[cfg(feature = "stac")]
+    #[test]
+    fn mosaic_max_assets_defaults_to_uncapped_and_is_overridable() {
+        // Default: uncapped, so upgrading never changes an existing mosaic's
+        // output. A tile that composites 32 assets today still composites 32.
+        assert_eq!(default_stac_mosaic_max_assets(), 0);
+
+        // `0` means unlimited, and is what an unset field resolves to.
+        let toml = r#"
+[[sources]]
+id = "s"
+name = "s"
+path = "x"
+type = "stac"
+mosaic_max_assets = 0
+"#;
+        let config: Config = toml::from_str(toml).unwrap();
+        assert_eq!(config.sources[0].mosaic_max_assets, 0);
+
+        // Omitted entirely: still uncapped.
+        let toml = r#"
+[[sources]]
+id = "s"
+name = "s"
+path = "x"
+type = "stac"
+"#;
+        let config: Config = toml::from_str(toml).unwrap();
+        assert_eq!(config.sources[0].mosaic_max_assets, 0);
+
+        // And an explicit override is honoured.
+        let toml = r#"
+[[sources]]
+id = "s"
+name = "s"
+path = "x"
+type = "stac"
+mosaic_max_assets = 3
+"#;
+        let config: Config = toml::from_str(toml).unwrap();
+        assert_eq!(config.sources[0].mosaic_max_assets, 3);
+    }
+
+    #[test]
+    fn mosaic_max_assets_has_no_effect_on_non_stac_sources() {
+        // The field is on the shared SourceConfig, so it parses for any
+        // source type; only the STAC dynamic path reads it.
+        let toml = r#"
+[[sources]]
+id = "p"
+name = "p"
+path = "x.pmtiles"
+type = "pmtiles"
+mosaic_max_assets = 4
+"#;
+        let config: Config = toml::from_str(toml).unwrap();
+        assert_eq!(config.sources[0].mosaic_max_assets, 4);
     }
 
     #[test]

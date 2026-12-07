@@ -1,4 +1,4 @@
-import { parseMarkdown } from '@comark/nuxt/parse';
+import { parseMarkdown } from '@comark/vue/parse';
 import { describe, expect, it } from 'vitest';
 
 import { chatMarkdownPlugins } from './chat-markdown';
