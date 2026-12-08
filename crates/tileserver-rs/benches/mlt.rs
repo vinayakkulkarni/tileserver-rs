@@ -35,9 +35,9 @@
 
 use bytes::Bytes;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use prost::Message;
+use geozero::mvt::{Message, Tile};
 use tileserver_rs::sources::{TileCompression, TileData, TileFormat};
-use tileserver_rs::transcode::{MvtProto, transcode_tile};
+use tileserver_rs::transcode::transcode_tile;
 
 // ---------------------------------------------------------------------------
 // Fixture loading
@@ -215,7 +215,7 @@ fn bench_mlt_decode_all(c: &mut Criterion) {
 ///
 /// Comparable to mlt-core's `bench_mvt_parse` — both measure the cost of
 /// parsing the MVT protobuf structure (though mlt-core uses `mvt_reader`
-/// while we use our prost-derived types).
+/// while we use the prost-derived types of `geozero`).
 fn bench_mvt_decode(c: &mut Criterion) {
     let mut group = c.benchmark_group("mvt_decode");
 
@@ -231,7 +231,7 @@ fn bench_mvt_decode(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::new("zoom", zoom), &fixtures, |b, fixtures| {
             b.iter(|| {
                 for fixture in fixtures {
-                    let _ = MvtProto::Tile::decode(std::hint::black_box(fixture.data));
+                    let _ = Tile::decode(std::hint::black_box(fixture.data));
                 }
             });
         });
@@ -368,7 +368,7 @@ fn bench_format_detection(c: &mut Criterion) {
 fn bench_mvt_encode(c: &mut Criterion) {
     // Decode a real MVT tile, then benchmark re-encoding it
     let mvt_data = include_bytes!("fixtures/4_8_10.mvt");
-    let tile = MvtProto::Tile::decode(&mvt_data[..]).expect("failed to decode MVT fixture");
+    let tile = Tile::decode(&mvt_data[..]).expect("failed to decode MVT fixture");
     let encoded_size = tile.encoded_len();
 
     let mut group = c.benchmark_group("mvt_encode");

@@ -30,6 +30,25 @@ pub struct AppState {
     pub upload_dir: Option<PathBuf>,
 }
 
+#[cfg(test)]
+impl AppState {
+    /// State for a unit test: the given sources and styles, no renderer,
+    /// no UI and no directories.
+    pub(crate) fn for_tests(sources: SourceManager, styles: StyleManager) -> Self {
+        Self {
+            sources: Arc::new(sources),
+            styles: Arc::new(styles),
+            renderer: None,
+            base_url: "http://localhost:8080".to_string(),
+            render_base_url: "http://127.0.0.1:8080".to_string(),
+            ui_enabled: false,
+            fonts_dir: None,
+            files_dir: None,
+            upload_dir: None,
+        }
+    }
+}
+
 /// Tracking info for an uploaded file source.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct UploadInfo {

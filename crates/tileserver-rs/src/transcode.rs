@@ -14,84 +14,6 @@ use crate::error::{Result, TileServerError};
 use crate::sources::{TileCompression, TileData, TileFormat};
 
 // ---------------------------------------------------------------------------
-// MVT Protobuf types (minimal prost-generated structs for encoding MVT tiles)
-// ---------------------------------------------------------------------------
-
-/// Minimal MVT protobuf types for encoding vector tiles.
-///
-/// These mirror the Mapbox Vector Tile specification v2.1 protobuf schema.
-/// Used only for MLT→MVT reverse transcoding (Phase 3).
-#[allow(non_snake_case)]
-pub mod MvtProto {
-    /// MVT geometry type.
-    #[non_exhaustive]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, prost::Enumeration)]
-    #[repr(i32)]
-    pub enum GeomType {
-        Unknown = 0,
-        Point = 1,
-        Linestring = 2,
-        Polygon = 3,
-    }
-
-    /// MVT property value.
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct Value {
-        #[prost(string, optional, tag = "1")]
-        pub string_value: Option<String>,
-        #[prost(float, optional, tag = "2")]
-        pub float_value: Option<f32>,
-        #[prost(double, optional, tag = "3")]
-        pub double_value: Option<f64>,
-        #[prost(int64, optional, tag = "4")]
-        pub int_value: Option<i64>,
-        #[prost(uint64, optional, tag = "5")]
-        pub uint_value: Option<u64>,
-        #[prost(sint64, optional, tag = "6")]
-        pub sint_value: Option<i64>,
-        #[prost(bool, optional, tag = "7")]
-        pub bool_value: Option<bool>,
-    }
-
-    /// MVT feature within a layer.
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct Feature {
-        #[prost(uint64, optional, tag = "1")]
-        pub id: Option<u64>,
-        #[prost(uint32, repeated, packed = "true", tag = "2")]
-        pub tags: Vec<u32>,
-        #[prost(enumeration = "GeomType", optional, tag = "3")]
-        pub r#type: Option<i32>,
-        #[prost(uint32, repeated, packed = "true", tag = "4")]
-        pub geometry: Vec<u32>,
-    }
-
-    /// MVT layer within a tile.
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct Layer {
-        #[prost(uint32, required, tag = "15")]
-        pub version: u32,
-        #[prost(string, required, tag = "1")]
-        pub name: String,
-        #[prost(message, repeated, tag = "2")]
-        pub features: Vec<Feature>,
-        #[prost(string, repeated, tag = "3")]
-        pub keys: Vec<String>,
-        #[prost(message, repeated, tag = "4")]
-        pub values: Vec<Value>,
-        #[prost(uint32, optional, tag = "5")]
-        pub extent: Option<u32>,
-    }
-
-    /// MVT tile (top-level message).
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct Tile {
-        #[prost(message, repeated, tag = "3")]
-        pub layers: Vec<Layer>,
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
 
@@ -278,6 +200,8 @@ fn mlt_to_mvt(mlt_bytes: &[u8]) -> Result<Bytes> {
 
 #[cfg(test)]
 mod tests {
+    use geozero::mvt::{Message, Tile, tile};
+
     use super::*;
 
     /// MVT command integer: `(id & 0x7) | (count << 3)`.
@@ -331,12 +255,11 @@ mod tests {
         // transcode_tile should return an error, not crash the thread.
         // We verify the catch_unwind wrapper by ensuring any failure
         // on malformed geometry returns Err, not a panic propagation.
-        use prost::Message;
-        let tile_proto = MvtProto::Tile {
-            layers: vec![MvtProto::Layer {
+        let tile_proto = Tile {
+            layers: vec![tile::Layer {
                 version: 2,
                 name: "test".to_string(),
-                features: vec![MvtProto::Feature {
+                features: vec![tile::Feature {
                     id: Some(1),
                     tags: vec![],
                     r#type: Some(3), // POLYGON
@@ -372,15 +295,14 @@ mod tests {
 
     /// Build a minimal valid MVT tile with one layer, one point feature.
     fn make_mvt_point_tile(layer_name: &str, x: i32, y: i32) -> Vec<u8> {
-        use prost::Message;
-        let tile = MvtProto::Tile {
-            layers: vec![MvtProto::Layer {
+        let tile = Tile {
+            layers: vec![tile::Layer {
                 version: 2,
                 name: layer_name.to_string(),
-                features: vec![MvtProto::Feature {
+                features: vec![tile::Feature {
                     id: Some(1),
                     tags: vec![0, 0], // key[0] = "name", value[0] = "test"
-                    r#type: Some(MvtProto::GeomType::Point as i32),
+                    r#type: Some(tile::GeomType::Point as i32),
                     geometry: vec![
                         command_integer(1, 1), // MoveTo(1)
                         zigzag_encode(x),
@@ -388,7 +310,7 @@ mod tests {
                     ],
                 }],
                 keys: vec!["name".to_string()],
-                values: vec![MvtProto::Value {
+                values: vec![tile::Value {
                     string_value: Some("test".to_string()),
                     ..Default::default()
                 }],
@@ -400,17 +322,16 @@ mod tests {
 
     /// Build a multi-feature MVT layer with various geometry types.
     fn make_mvt_multi_feature_tile() -> Vec<u8> {
-        use prost::Message;
-        let tile = MvtProto::Tile {
-            layers: vec![MvtProto::Layer {
+        let tile = Tile {
+            layers: vec![tile::Layer {
                 version: 2,
                 name: "buildings".to_string(),
                 features: vec![
                     // Feature 1: Point
-                    MvtProto::Feature {
+                    tile::Feature {
                         id: Some(1),
                         tags: vec![0, 0, 1, 1], // name=building_a, height=10
-                        r#type: Some(MvtProto::GeomType::Point as i32),
+                        r#type: Some(tile::GeomType::Point as i32),
                         geometry: vec![
                             command_integer(1, 1),
                             zigzag_encode(100),
@@ -418,10 +339,10 @@ mod tests {
                         ],
                     },
                     // Feature 2: Point
-                    MvtProto::Feature {
+                    tile::Feature {
                         id: Some(2),
                         tags: vec![0, 2, 1, 3], // name=building_b, height=25
-                        r#type: Some(MvtProto::GeomType::Point as i32),
+                        r#type: Some(tile::GeomType::Point as i32),
                         geometry: vec![
                             command_integer(1, 1),
                             zigzag_encode(300),
@@ -429,10 +350,10 @@ mod tests {
                         ],
                     },
                     // Feature 3: Point with no ID
-                    MvtProto::Feature {
+                    tile::Feature {
                         id: None,
                         tags: vec![0, 4], // name=building_c
-                        r#type: Some(MvtProto::GeomType::Point as i32),
+                        r#type: Some(tile::GeomType::Point as i32),
                         geometry: vec![
                             command_integer(1, 1),
                             zigzag_encode(500),
@@ -442,23 +363,23 @@ mod tests {
                 ],
                 keys: vec!["name".to_string(), "height".to_string()],
                 values: vec![
-                    MvtProto::Value {
+                    tile::Value {
                         string_value: Some("building_a".to_string()),
                         ..Default::default()
                     },
-                    MvtProto::Value {
+                    tile::Value {
                         int_value: Some(10),
                         ..Default::default()
                     },
-                    MvtProto::Value {
+                    tile::Value {
                         string_value: Some("building_b".to_string()),
                         ..Default::default()
                     },
-                    MvtProto::Value {
+                    tile::Value {
                         int_value: Some(25),
                         ..Default::default()
                     },
-                    MvtProto::Value {
+                    tile::Value {
                         string_value: Some("building_c".to_string()),
                         ..Default::default()
                     },
@@ -471,16 +392,15 @@ mod tests {
 
     /// Build an MVT tile with multiple layers.
     fn make_mvt_multi_layer_tile() -> Vec<u8> {
-        use prost::Message;
-        let tile = MvtProto::Tile {
+        let tile = Tile {
             layers: vec![
-                MvtProto::Layer {
+                tile::Layer {
                     version: 2,
                     name: "roads".to_string(),
-                    features: vec![MvtProto::Feature {
+                    features: vec![tile::Feature {
                         id: Some(1),
                         tags: vec![0, 0],
-                        r#type: Some(MvtProto::GeomType::Linestring as i32),
+                        r#type: Some(tile::GeomType::Linestring as i32),
                         geometry: vec![
                             command_integer(1, 1), // MoveTo
                             zigzag_encode(0),
@@ -491,19 +411,19 @@ mod tests {
                         ],
                     }],
                     keys: vec!["class".to_string()],
-                    values: vec![MvtProto::Value {
+                    values: vec![tile::Value {
                         string_value: Some("highway".to_string()),
                         ..Default::default()
                     }],
                     extent: Some(4096),
                 },
-                MvtProto::Layer {
+                tile::Layer {
                     version: 2,
                     name: "water".to_string(),
-                    features: vec![MvtProto::Feature {
+                    features: vec![tile::Feature {
                         id: Some(10),
                         tags: vec![0, 0],
-                        r#type: Some(MvtProto::GeomType::Polygon as i32),
+                        r#type: Some(tile::GeomType::Polygon as i32),
                         geometry: vec![
                             command_integer(1, 1), // MoveTo
                             zigzag_encode(10),
@@ -519,7 +439,7 @@ mod tests {
                         ],
                     }],
                     keys: vec!["type".to_string()],
-                    values: vec![MvtProto::Value {
+                    values: vec![tile::Value {
                         string_value: Some("lake".to_string()),
                         ..Default::default()
                     }],
@@ -591,8 +511,6 @@ mod tests {
 
     #[test]
     fn test_roundtrip_mvt_mlt_mvt_point() {
-        use prost::Message;
-
         let mvt_bytes = make_mvt_point_tile("roundtrip", 100, 200);
         let original_tile = TileData {
             data: Bytes::from(mvt_bytes),
@@ -604,8 +522,8 @@ mod tests {
         let roundtripped = transcode_tile(&mlt_tile, TileFormat::Pbf).unwrap();
         assert_eq!(roundtripped.format, TileFormat::Pbf);
 
-        let tile = MvtProto::Tile::decode(roundtripped.data.as_ref())
-            .expect("roundtripped MVT should decode");
+        let tile =
+            Tile::decode(roundtripped.data.as_ref()).expect("roundtripped MVT should decode");
         assert_eq!(tile.layers.len(), 1, "point tile keeps its single layer");
         let layer = tile
             .layers
@@ -617,15 +535,13 @@ mod tests {
             layer
                 .features
                 .iter()
-                .any(|f| f.r#type == Some(MvtProto::GeomType::Point as i32)),
+                .any(|f| f.r#type == Some(tile::GeomType::Point as i32)),
             "point geometry type preserved"
         );
     }
 
     #[test]
     fn test_roundtrip_mvt_mlt_mvt_multi_feature() {
-        use prost::Message;
-
         let mvt_bytes = make_mvt_multi_feature_tile();
         let original = TileData {
             data: Bytes::from(mvt_bytes),
@@ -636,8 +552,8 @@ mod tests {
         let roundtripped = transcode_tile(&mlt, TileFormat::Pbf).unwrap();
         assert_eq!(roundtripped.format, TileFormat::Pbf);
 
-        let tile = MvtProto::Tile::decode(roundtripped.data.as_ref())
-            .expect("roundtripped MVT should decode");
+        let tile =
+            Tile::decode(roundtripped.data.as_ref()).expect("roundtripped MVT should decode");
         assert_eq!(tile.layers.len(), 1, "single layer preserved");
         let layer = tile
             .layers
@@ -649,15 +565,13 @@ mod tests {
             layer
                 .features
                 .iter()
-                .any(|f| f.r#type == Some(MvtProto::GeomType::Point as i32)),
+                .any(|f| f.r#type == Some(tile::GeomType::Point as i32)),
             "point geometry type preserved"
         );
     }
 
     #[test]
     fn test_roundtrip_mvt_mlt_mvt_multi_layer() {
-        use prost::Message;
-
         let mvt_bytes = make_mvt_multi_layer_tile();
         let original = TileData {
             data: Bytes::from(mvt_bytes),
@@ -668,8 +582,8 @@ mod tests {
         let roundtripped = transcode_tile(&mlt, TileFormat::Pbf).unwrap();
         assert_eq!(roundtripped.format, TileFormat::Pbf);
 
-        let tile = MvtProto::Tile::decode(roundtripped.data.as_ref())
-            .expect("roundtripped MVT should decode");
+        let tile =
+            Tile::decode(roundtripped.data.as_ref()).expect("roundtripped MVT should decode");
         assert_eq!(tile.layers.len(), 2, "both layers preserved");
 
         let roads = tile
@@ -682,7 +596,7 @@ mod tests {
             roads
                 .features
                 .iter()
-                .any(|f| f.r#type == Some(MvtProto::GeomType::Linestring as i32)),
+                .any(|f| f.r#type == Some(tile::GeomType::Linestring as i32)),
             "roads linestring geometry preserved"
         );
 
@@ -696,7 +610,7 @@ mod tests {
             water
                 .features
                 .iter()
-                .any(|f| f.r#type == Some(MvtProto::GeomType::Polygon as i32)),
+                .any(|f| f.r#type == Some(tile::GeomType::Polygon as i32)),
             "water polygon geometry preserved"
         );
     }

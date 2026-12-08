@@ -6,18 +6,9 @@
  * @see https://webllm.mlc.ai/
  */
 
-// Re-export core types from TanStack AI Vue
 import type { UIMessage as TanStackUIMessage } from '@tanstack/ai-vue';
 import type { MessagePart as TanStackMessagePart } from '@tanstack/ai';
 import type { Map as MaplibreMap } from 'maplibre-gl';
-
-// Re-export message part types from TanStack AI
-export type {
-  TextPart,
-  ToolCallPart,
-  ToolResultPart,
-  MessagePart,
-} from '@tanstack/ai';
 
 /**
  * Readonly UIMessage type - matches what TanStack AI Vue returns from useChat.
@@ -29,9 +20,6 @@ export interface ReadonlyUIMessage {
   readonly parts: readonly TanStackMessagePart[];
   readonly createdAt?: Date;
 }
-
-// Re-export original UIMessage for cases where mutable is needed
-export type { TanStackUIMessage as UIMessage };
 
 // ============================================================================
 // WEBLLM TYPES
@@ -136,19 +124,6 @@ export type RemoteStreamEvent =
   | { kind: 'tool'; id: string; name: string; args: string };
 
 // ============================================================================
-// MAP TOOLS
-// ============================================================================
-
-/**
- * Map tool call result from client tool execution
- */
-export interface MapToolResult {
-  toolCallId: string;
-  toolName: string;
-  result: unknown;
-}
-
-// ============================================================================
 // CHAT PERSISTENCE TYPES (TanStack DB)
 // ============================================================================
 
@@ -172,29 +147,6 @@ export interface ChatMessage extends Record<string, unknown> {
   content: string;
   timestamp: number;
   toolCalls?: StoredToolCall[];
-}
-
-/**
- * Persisted spatial query result for TanStack DB collections.
- */
-export interface SpatialResult extends Record<string, unknown> {
-  id: string;
-  /** Links to the ChatMessage.id that triggered this query */
-  messageId: string;
-  source: string;
-  features: SpatialResultFeature[];
-  total: number;
-  truncated: boolean;
-  timestamp: number;
-}
-
-/**
- * Individual feature in a spatial query result
- */
-export interface SpatialResultFeature {
-  layer: string;
-  geometryType?: string;
-  properties: Record<string, unknown>;
 }
 
 // ============================================================================
@@ -258,50 +210,10 @@ export interface LlmPalettePosition {
 // COMPONENT PROPS TYPES
 // ============================================================================
 
-/**
- * Props for LlmPanel component
- */
-export interface LlmPanelProps {
-  open: boolean;
-}
-
-/**
- * Emits for LlmPanel component
- */
-export interface LlmPanelEmits {
-  (e: 'update:open', value: boolean): void;
-}
-
-/**
- * Props for LlmMessageList component
- */
-export interface LlmMessageListProps {
-  messages: readonly ReadonlyUIMessage[];
-  isLoading: boolean;
-}
-
-/**
- * Props for LlmInput component
- */
-export interface LlmInputProps {
-  modelValue: string;
-  isLoading: boolean;
-  engineStatus: LlmEngineStatus;
-  hasMessages: boolean;
-}
-
 /** Result of a provider "Test connection" request. */
 export interface LlmConnectionTestResult {
   ok: boolean;
   message: string;
-}
-
-/**
- * Emits for LlmInput component
- */
-export interface LlmInputEmits {
-  (e: 'update:modelValue', value: string): void;
-  (e: 'submit' | 'stop'): void;
 }
 
 /**

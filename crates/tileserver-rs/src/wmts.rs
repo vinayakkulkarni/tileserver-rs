@@ -50,9 +50,7 @@ pub fn generate_wmts_capabilities(
     let mut xml = String::with_capacity(32768);
 
     // Build query string for key parameter
-    let key_query = key
-        .map(|k| format!("?key={}", urlencoding::encode(k)))
-        .unwrap_or_default();
+    let key_query = crate::sources::key_query(key);
 
     // XML declaration and root element
     xml.push_str(r#"<?xml version="1.0" encoding="UTF-8"?>

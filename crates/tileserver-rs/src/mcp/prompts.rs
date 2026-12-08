@@ -110,7 +110,8 @@ pub fn get_prompt(request: &GetPromptRequestParams) -> Result<GetPromptResult, M
             let text = format!(
                 "I want to find features in table `{table_id}` matching this intent: \
                  `{intent}`. Suggest a CQL2 text filter expression that satisfies the intent. \
-                 Use only fields documented in the table's queryables."
+                 Call tileserver_get_queryables for `{table_id}` first and use only the \
+                 columns it marks as filterable."
             );
             Ok(text_prompt(
                 "Translate a natural-language intent into a CQL2 filter.",

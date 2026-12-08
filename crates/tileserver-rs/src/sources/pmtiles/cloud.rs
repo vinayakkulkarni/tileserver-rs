@@ -1,10 +1,7 @@
 //! Cloud object storage PMTiles source (S3/Azure Blob/GCS) via `object_store` crate.
 
 use async_trait::async_trait;
-use pmtiles::{
-    AsyncPmTilesReader, Compression as PmCompression, HashMapCache, ObjectStoreBackend, TileCoord,
-    TileType,
-};
+use pmtiles::{AsyncPmTilesReader, HashMapCache, ObjectStoreBackend, TileCoord, TileType};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
@@ -69,7 +66,7 @@ impl CloudPmTilesSource {
             .and_then(|metadata| vector_layers(&metadata));
 
         let header = reader.get_header();
-        let tile_compression = convert_compression(header.tile_compression);
+        let tile_compression = super::convert_compression(header.tile_compression);
         let metadata = TileMetadata {
             id: config.id.clone(),
             name: config.name.clone().unwrap_or_else(|| config.id.clone()),
@@ -168,16 +165,6 @@ fn vector_layers(metadata: &str) -> Option<serde_json::Value> {
         .ok()?
         .get("vector_layers")
         .cloned()
-}
-
-fn convert_compression(compression: PmCompression) -> TileCompression {
-    match compression {
-        PmCompression::None => TileCompression::None,
-        PmCompression::Gzip => TileCompression::Gzip,
-        PmCompression::Brotli => TileCompression::Brotli,
-        PmCompression::Zstd => TileCompression::Zstd,
-        PmCompression::Unknown => TileCompression::None,
-    }
 }
 
 #[async_trait]
@@ -376,30 +363,6 @@ mod tests {
     fn test_is_cloud_url_case_sensitive() {
         assert!(!is_cloud_url("S3://bucket/key"));
         assert!(!is_cloud_url("GS://bucket/key"));
-    }
-
-    #[test]
-    fn test_convert_compression_all_variants() {
-        assert_eq!(
-            convert_compression(PmCompression::None),
-            TileCompression::None
-        );
-        assert_eq!(
-            convert_compression(PmCompression::Gzip),
-            TileCompression::Gzip
-        );
-        assert_eq!(
-            convert_compression(PmCompression::Brotli),
-            TileCompression::Brotli
-        );
-        assert_eq!(
-            convert_compression(PmCompression::Zstd),
-            TileCompression::Zstd
-        );
-        assert_eq!(
-            convert_compression(PmCompression::Unknown),
-            TileCompression::None
-        );
     }
 
     fn make_config(path: &str) -> crate::config::SourceConfig {

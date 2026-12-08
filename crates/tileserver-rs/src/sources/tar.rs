@@ -17,8 +17,9 @@ use std::path::Path;
 
 use crate::config::SourceConfig;
 use crate::error::{Result, TileServerError};
+use crate::sources::dir::{detect_compression, tile_x_to_lon, tile_y_to_lat};
 use crate::sources::tile_layout::flip_y;
-use crate::sources::{TileCompression, TileData, TileFormat, TileMetadata, TileSource};
+use crate::sources::{TileData, TileFormat, TileMetadata, TileSource};
 
 /// `(z, x, y) → byte range` tile index into a decompressed archive buffer.
 type TileIndex = HashMap<(u8, u32, u32), Range<usize>>;
@@ -436,26 +437,6 @@ fn read_varint(buf: &[u8], mut pos: usize) -> Option<(u64, usize)> {
             return None;
         }
     }
-}
-
-/// Detect gzip framing on raw tile bytes (matches the MBTiles source policy).
-fn detect_compression(data: &[u8]) -> TileCompression {
-    if data.len() >= 2 && data[0] == 0x1f && data[1] == 0x8b {
-        TileCompression::Gzip
-    } else {
-        TileCompression::None
-    }
-}
-
-/// Web Mercator tile column → longitude (degrees) of its western edge.
-fn tile_x_to_lon(x: u32, z: u8) -> f64 {
-    f64::from(x) / f64::from(1u32 << z) * 360.0 - 180.0
-}
-
-/// Web Mercator tile row → latitude (degrees) of its northern edge.
-fn tile_y_to_lat(y: u32, z: u8) -> f64 {
-    let n = std::f64::consts::PI * (1.0 - 2.0 * f64::from(y) / f64::from(1u32 << z));
-    n.sinh().atan().to_degrees()
 }
 
 #[cfg(test)]
