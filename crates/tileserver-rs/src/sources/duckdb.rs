@@ -15,20 +15,7 @@ const DEFAULT_MIN_ZOOM: u8 = 0;
 const DEFAULT_MAX_ZOOM: u8 = 22;
 const MVT_EXTENT: u32 = 4096;
 
-pub fn tile_to_bbox(z: u8, x: u32, y: u32) -> [f64; 4] {
-    let n = 2.0_f64.powi(z as i32);
-    let lon_min = x as f64 / n * 360.0 - 180.0;
-    let lon_max = (x + 1) as f64 / n * 360.0 - 180.0;
-    let lat_max = (std::f64::consts::PI * (1.0 - 2.0 * y as f64 / n))
-        .sinh()
-        .atan()
-        .to_degrees();
-    let lat_min = (std::f64::consts::PI * (1.0 - 2.0 * (y + 1) as f64 / n))
-        .sinh()
-        .atan()
-        .to_degrees();
-    [lon_min, lat_min, lon_max, lat_max]
-}
+pub use super::tile_to_wgs84_bbox as tile_to_bbox;
 
 /// Fill the `{z}`, `{x}`, `{y}`, `{bbox}` and `{bbox_xmin}`…`{bbox_ymax}`
 /// placeholders in `query` in one pass. Other `{…}` text is copied as is.

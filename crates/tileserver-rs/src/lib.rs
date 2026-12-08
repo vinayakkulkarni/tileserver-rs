@@ -49,7 +49,7 @@ pub use sources::{
 };
 pub use styles::{Style, StyleInfo, StyleManager, UrlQueryParams, rewrite_style_for_api};
 #[cfg(feature = "mlt")]
-pub use transcode::{MvtProto, transcode_tile};
+pub use transcode::transcode_tile;
 
 #[cfg(feature = "postgres")]
 pub use config::{PostgresConfig, PostgresFunctionConfig};

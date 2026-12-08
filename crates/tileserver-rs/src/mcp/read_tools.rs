@@ -504,15 +504,8 @@ mod tests {
         }])
         .unwrap();
         Arc::new(AppState {
-            sources: Arc::new(sources),
-            styles: Arc::new(styles),
-            renderer: None,
-            base_url: "http://localhost:8080".into(),
-            render_base_url: "http://127.0.0.1:8080".into(),
-            ui_enabled: false,
             fonts_dir: Some(format!("{DATA}/fonts").into()),
-            files_dir: None,
-            upload_dir: None,
+            ..AppState::for_tests(sources, styles)
         })
     }
 
@@ -1104,17 +1097,10 @@ srid = 4326
         let sources = crate::sources::SourceManager::from_configs_with_postgres(&[], Some(&config))
             .await
             .expect("PostGIS must be reachable: set DATABASE_URL");
-        Arc::new(AppState {
-            sources: Arc::new(sources),
-            styles: Arc::new(crate::styles::StyleManager::new()),
-            renderer: None,
-            base_url: "http://localhost:8080".into(),
-            render_base_url: "http://127.0.0.1:8080".into(),
-            ui_enabled: false,
-            fonts_dir: None,
-            files_dir: None,
-            upload_dir: None,
-        })
+        Arc::new(AppState::for_tests(
+            sources,
+            crate::styles::StyleManager::new(),
+        ))
     }
 
     /// `cities` is `id SERIAL PRIMARY KEY, name TEXT NOT NULL, country TEXT

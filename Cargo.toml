@@ -69,7 +69,6 @@ prost            = "0.14.6"
 # CEL (Common Expression Language) per-feature vector tile filtering. Default
 # features off: only `regex` (for `matches()`); chrono and encoders are not needed.
 cel              = { version = "0.16.1", default-features = false, features = ["regex"] }
-geo-types        = "0.7.21"
 
 # MLT support — unblocked May 8 2026 by cql2 0.5.6 (geo 0.31 → 0.33). 0.9.1
 # renamed `TileLayer01` → `TileLayer`; transcode.rs callsites updated.
@@ -157,19 +156,16 @@ stac             = { version = "0.17.7", default-features = false }
 # PostgreSQL (optional)
 deadpool-postgres = "0.14.2"
 tokio-postgres   = { version = "0.7.18", features = ["with-serde_json-1"] }
-postgres-types   = { version = "0.2.14", features = ["derive"] }
 semver           = "1.0.28"
 moka             = { version = "0.12.16", features = ["future"] }
 
 # OGC API (optional, used with postgres)
-geojson          = "1.0.0"
 cql2             = "0.6.1"
 
 # GeoParquet (optional)
 parquet          = { version = "60.2.0", default-features = false, features = ["arrow", "zstd", "snap", "lz4", "async"] }
 arrow-array      = "60.2.0"
 arrow-schema     = "60.2.0"
-arrow-cast       = "60.2.0"
 
 # DuckDB (optional)
 duckdb           = { version = "1.20001.0", features = ["bundled"] }

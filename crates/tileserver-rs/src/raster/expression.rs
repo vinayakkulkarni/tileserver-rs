@@ -39,8 +39,6 @@ pub enum ExpressionError {
     BandOutOfRange { band: String, available: usize },
     #[error("expression references unknown variable `{0}` (expected `b1`, `b2`, ...)")]
     UnknownVariable(String),
-    #[error("expression evaluation failed: {0}")]
-    Eval(String),
     #[error("expression is longer than {MAX_EXPRESSION_BYTES} bytes")]
     TooLong,
 }
@@ -146,10 +144,8 @@ fn parse_band_index(name: &str) -> Result<usize, ExpressionError> {
 ///
 /// # Errors
 ///
-/// Returns [`ExpressionError::Eval`] if the underlying evaluator
-/// returns an error at any pixel (rare; typically only happens for
-/// expressions containing user-defined functions that we do not
-/// currently expose).
+/// Returns no error today: a pixel the evaluator cannot compute is masked
+/// in the output. The `Result` keeps the signature stable for callers.
 pub fn apply(expr: &ParsedExpression, img: &RasterImage) -> Result<RasterImage, ExpressionError> {
     let (_, h, w) = img.data().dim();
     let mut out = Array3::<f32>::zeros((1, h, w));

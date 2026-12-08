@@ -207,9 +207,7 @@ pub fn composite_tilejson(
     base_url: &str,
     key: Option<&str>,
 ) -> TileJson {
-    let key_query = key
-        .map(|k| format!("?key={}", urlencoding::encode(k)))
-        .unwrap_or_default();
+    let key_query = crate::sources::key_query(key);
     let tile_url = format!("{base_url}/data/{composite_id}/{{z}}/{{x}}/{{y}}.pbf{key_query}");
 
     let minzoom = sources.iter().map(|m| m.minzoom).max().unwrap_or(0);

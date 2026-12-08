@@ -245,6 +245,7 @@ pub(crate) struct RenderedTile {
     /// `true` when every pixel is fully transparent: the source has no data
     /// in this tile. Read from the pixels before they are encoded, so a caller
     /// does not have to decode the PNG to find out.
+    #[cfg_attr(not(feature = "stac"), allow(dead_code))]
     pub(crate) blank: bool,
 }
 
