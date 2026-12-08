@@ -19,6 +19,15 @@ mod render;
 mod spatial;
 mod styles;
 
+// Route logic that the MCP tools reuse, so a tool and its route give the
+// same answer.
+#[cfg(feature = "mcp")]
+pub(crate) use data::{LayerFeatures, mvt_features, vector_tile_raw};
+#[cfg(feature = "mcp")]
+pub(crate) use fonts::list_fonts;
+#[cfg(feature = "mcp")]
+pub(crate) use spatial::source_schema;
+
 use axum::{
     Json, Router,
     extract::{Query, State},

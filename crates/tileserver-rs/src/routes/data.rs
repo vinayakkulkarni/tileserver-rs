@@ -573,16 +573,30 @@ fn to_mvt_bytes(
     Ok((tile.data.to_vec(), tile.compression))
 }
 
-/// Get a tile as GeoJSON (helper function)
-async fn get_tile_as_geojson(
+/// The GeoJSON features of one layer of a vector tile.
+pub(crate) struct LayerFeatures {
+    /// Layer name.
+    pub(crate) name: String,
+    /// Side of the tile in the layer's coordinate units (4096 by default).
+    pub(crate) extent: u32,
+    /// Features with geometry in tile coordinates (`0..extent`, y down).
+    pub(crate) features: Vec<serde_json::Value>,
+}
+
+/// Fetch the tile of a vector (PBF) source and return its raw MVT bytes.
+///
+/// # Errors
+///
+/// [`TileServerError::SourceNotFound`], [`TileServerError::TileNotFound`],
+/// and [`TileServerError::RenderError`] for a source that is not PBF or a
+/// tile compression that cannot be decoded.
+pub(crate) async fn vector_tile_raw(
     state: &crate::reload::AppState,
     source_id: &str,
     z: u8,
     x: u32,
     y: u32,
-) -> Result<Response, TileServerError> {
-    use geozero::ProcessToJson;
-    use geozero::mvt::{Message, Tile};
+) -> Result<Vec<u8>, TileServerError> {
     use sources::TileCompression;
 
     let source = state
@@ -604,44 +618,75 @@ async fn get_tile_as_geojson(
         .ok_or(TileServerError::TileNotFound { z, x, y })?;
 
     // Decompress if needed
-    let raw_data = match tile.compression {
+    match tile.compression {
         TileCompression::Gzip => crate::compression::decode_gzip(&tile.data)
-            .map_err(|e| TileServerError::RenderError(format!("failed to decompress tile: {e}")))?,
-        TileCompression::None => tile.data.to_vec(),
-        _ => {
-            return Err(TileServerError::RenderError(format!(
-                "unsupported compression: {:?}",
-                tile.compression
-            )));
-        }
-    };
+            .map_err(|e| TileServerError::RenderError(format!("failed to decompress tile: {e}"))),
+        TileCompression::None => Ok(tile.data.to_vec()),
+        _ => Err(TileServerError::RenderError(format!(
+            "unsupported compression: {:?}",
+            tile.compression
+        ))),
+    }
+}
+
+/// Decode raw MVT bytes into GeoJSON features, one group per layer. A layer
+/// that cannot be converted is left out.
+///
+/// # Errors
+///
+/// [`TileServerError::RenderError`] when `raw` is not an MVT tile.
+pub(crate) fn mvt_features(raw: &[u8]) -> Result<Vec<LayerFeatures>, TileServerError> {
+    use geozero::ProcessToJson;
+    use geozero::mvt::{Message, Tile};
 
     // Parse MVT tile using prost
-    let mvt_tile = Tile::decode(raw_data.as_slice())
+    let mvt_tile = Tile::decode(raw)
         .map_err(|e| TileServerError::RenderError(format!("failed to decode MVT tile: {}", e)))?;
 
-    // Convert each layer to GeoJSON and combine into a FeatureCollection
-    let mut all_features: Vec<serde_json::Value> = Vec::with_capacity(mvt_tile.layers.len() * 64);
-
+    let mut layers = Vec::with_capacity(mvt_tile.layers.len());
     for mut layer in mvt_tile.layers {
         // Each layer implements GeozeroDatasource which can convert to JSON
         if let Ok(layer_json) = layer.to_json()
-            && let Ok(fc) = serde_json::from_str::<serde_json::Value>(&layer_json)
-            && let Some(features) = fc.get("features").and_then(|f| f.as_array())
+            && let Ok(mut fc) = serde_json::from_str::<serde_json::Value>(&layer_json)
+            && let Some(serde_json::Value::Array(features)) =
+                fc.get_mut("features").map(serde_json::Value::take)
         {
-            // Add layer name to each feature's properties
-            for feature in features {
-                let mut feature = feature.clone();
-                if let Some(props) = feature.get_mut("properties")
-                    && let Some(props_obj) = props.as_object_mut()
-                {
-                    props_obj.insert(
-                        "_layer".to_string(),
-                        serde_json::Value::String(layer.name.clone()),
-                    );
-                }
-                all_features.push(feature);
+            layers.push(LayerFeatures {
+                extent: layer.extent(),
+                name: layer.name,
+                features,
+            });
+        }
+    }
+    Ok(layers)
+}
+
+/// Get a tile as GeoJSON (helper function)
+async fn get_tile_as_geojson(
+    state: &crate::reload::AppState,
+    source_id: &str,
+    z: u8,
+    x: u32,
+    y: u32,
+) -> Result<Response, TileServerError> {
+    let raw_data = vector_tile_raw(state, source_id, z, x, y).await?;
+    let layers = mvt_features(&raw_data)?;
+
+    // Combine the layers into one FeatureCollection
+    let mut all_features: Vec<serde_json::Value> =
+        Vec::with_capacity(layers.iter().map(|layer| layer.features.len()).sum());
+    for layer in layers {
+        // Add layer name to each feature's properties
+        for mut feature in layer.features {
+            if let Some(props) = feature.get_mut("properties")
+                && let Some(props_obj) = props.as_object_mut()
+            {
+                props_obj.insert(
+                    "_layer".to_string(),
+                    serde_json::Value::String(layer.name.clone()),
+                );
             }
+            all_features.push(feature);
         }
     }
 
@@ -878,6 +923,170 @@ mod band_math_tests {
         assert_eq!(out.format, sources::TileFormat::Png);
         assert!(!out.data.is_empty());
         assert_ne!(out.data.as_ref(), original.as_slice());
+    }
+}
+
+#[cfg(test)]
+mod geojson_tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use bytes::Bytes;
+    use geozero::mvt::{Message, Tile, tile};
+
+    use super::{mvt_features, vector_tile_raw};
+    use crate::reload::AppState;
+    use crate::sources::{
+        SourceManager, TileCompression, TileData, TileFormat, TileMetadata, TileSource,
+    };
+    use crate::styles::StyleManager;
+
+    /// A source that answers every address with the same stored tile.
+    struct OneTile {
+        meta: TileMetadata,
+        tile: TileData,
+    }
+
+    #[async_trait]
+    impl TileSource for OneTile {
+        async fn get_tile(
+            &self,
+            _z: u8,
+            _x: u32,
+            _y: u32,
+        ) -> crate::error::Result<Option<TileData>> {
+            Ok(Some(self.tile.clone()))
+        }
+
+        fn metadata(&self) -> &TileMetadata {
+            &self.meta
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// App state with one source `s` that stores `data` as `format` with
+    /// `compression`.
+    fn state(data: Vec<u8>, format: TileFormat, compression: TileCompression) -> AppState {
+        let source = OneTile {
+            meta: TileMetadata {
+                id: "s".to_string(),
+                name: "s".to_string(),
+                description: None,
+                attribution: None,
+                format,
+                minzoom: 0,
+                maxzoom: 14,
+                bounds: None,
+                center: None,
+                vector_layers: None,
+            },
+            tile: TileData {
+                data: Bytes::from(data),
+                format,
+                compression,
+            },
+        };
+        let mut map: HashMap<String, Arc<dyn TileSource>> = HashMap::new();
+        map.insert("s".to_string(), Arc::new(source));
+        AppState {
+            sources: Arc::new(SourceManager::from_sources(map)),
+            styles: Arc::new(StyleManager::new()),
+            renderer: None,
+            base_url: "http://localhost:8080".into(),
+            render_base_url: "http://127.0.0.1:8080".into(),
+            ui_enabled: false,
+            fonts_dir: None,
+            files_dir: None,
+            upload_dir: None,
+        }
+    }
+
+    /// One layer `roads` with extent 512 and one point feature at (25, 17).
+    fn roads_tile() -> Vec<u8> {
+        Tile {
+            layers: vec![tile::Layer {
+                version: 2,
+                name: "roads".to_string(),
+                features: vec![tile::Feature {
+                    id: Some(7),
+                    tags: Vec::new(),
+                    r#type: Some(1),
+                    // MoveTo(1), zigzag(25) = 50, zigzag(17) = 34.
+                    geometry: vec![9, 50, 34],
+                }],
+                keys: Vec::new(),
+                values: Vec::new(),
+                extent: Some(512),
+            }],
+        }
+        .encode_to_vec()
+    }
+
+    #[tokio::test]
+    async fn gzip_tile_is_decompressed() {
+        let raw = roads_tile();
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut encoder, &raw).unwrap();
+        let gzip = encoder.finish().unwrap();
+        let state = state(gzip, TileFormat::Pbf, TileCompression::Gzip);
+
+        assert_eq!(vector_tile_raw(&state, "s", 0, 0, 0).await.unwrap(), raw);
+    }
+
+    #[tokio::test]
+    async fn tile_that_cannot_be_read_as_vector_is_refused() {
+        let corrupt = state(b"not gzip".to_vec(), TileFormat::Pbf, TileCompression::Gzip);
+        let err = vector_tile_raw(&corrupt, "s", 0, 0, 0).await.unwrap_err();
+        assert!(
+            err.to_string().contains("failed to decompress tile"),
+            "{err}"
+        );
+
+        let zstd = state(roads_tile(), TileFormat::Pbf, TileCompression::Zstd);
+        let err = vector_tile_raw(&zstd, "s", 0, 0, 0).await.unwrap_err();
+        assert!(
+            err.to_string().contains("unsupported compression: Zstd"),
+            "{err}"
+        );
+
+        let raster = state(roads_tile(), TileFormat::Png, TileCompression::None);
+        let err = vector_tile_raw(&raster, "s", 0, 0, 0).await.unwrap_err();
+        assert!(
+            err.to_string().contains("only supported for vector tiles"),
+            "{err}"
+        );
+
+        let err = vector_tile_raw(&raster, "other", 0, 0, 0)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("other"), "{err}");
+    }
+
+    #[test]
+    fn mvt_features_keeps_the_layer_name_extent_and_tile_coordinates() {
+        let layers = mvt_features(&roads_tile()).unwrap();
+
+        assert_eq!(layers.len(), 1);
+        assert_eq!(layers[0].name, "roads");
+        assert_eq!(layers[0].extent, 512);
+        assert_eq!(layers[0].features.len(), 1);
+        assert_eq!(
+            layers[0].features[0]["geometry"],
+            serde_json::json!({ "type": "Point", "coordinates": [25, 17] })
+        );
+    }
+
+    #[test]
+    fn mvt_features_refuses_bytes_that_are_not_a_tile() {
+        let err = mvt_features(&[0xff, 0xff, 0xff]).err().expect("an error");
+        assert!(
+            err.to_string().contains("failed to decode MVT tile"),
+            "{err}"
+        );
     }
 }
 

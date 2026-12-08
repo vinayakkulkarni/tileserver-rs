@@ -404,7 +404,7 @@ fn mbtiles_tile_type(format: Option<&str>) -> &'static str {
 
 /// Decode one stored tile. Vector tiles get per-layer statistics; other
 /// formats report sizes only.
-fn tile_report(
+pub(crate) fn tile_report(
     address: TileAddress,
     data: Option<Bytes>,
     compression: TileCompression,
@@ -521,7 +521,7 @@ const fn compression_from_pmtiles(compression: pmtiles::Compression) -> TileComp
     }
 }
 
-const fn compression_name(compression: TileCompression) -> &'static str {
+pub(crate) const fn compression_name(compression: TileCompression) -> &'static str {
     match compression {
         TileCompression::None => "none",
         TileCompression::Gzip => "gzip",
