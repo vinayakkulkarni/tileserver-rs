@@ -14,7 +14,7 @@ use crate::sources;
 
 /// Layer info extracted from vector_layers metadata
 #[derive(serde::Serialize)]
-struct SpatialLayerInfo {
+pub(crate) struct SpatialLayerInfo {
     id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     description: Option<String>,
@@ -29,7 +29,7 @@ struct SpatialLayerInfo {
 
 /// Field info from vector layer metadata
 #[derive(serde::Serialize)]
-struct SpatialFieldInfo {
+pub(crate) struct SpatialFieldInfo {
     name: String,
     #[serde(rename = "type")]
     field_type: String,
@@ -37,7 +37,7 @@ struct SpatialFieldInfo {
 
 /// Schema response for a source
 #[derive(serde::Serialize)]
-pub(super) struct SpatialSchemaResponse {
+pub(crate) struct SpatialSchemaResponse {
     source: String,
     format: String,
     minzoom: u8,
@@ -124,17 +124,19 @@ pub(crate) async fn get_spatial_schema(
         None => return Err(TileServerError::SourceNotFound(source_id)),
     };
 
-    let meta = source.metadata();
-    let layers = extract_layer_info(&meta.vector_layers);
+    Ok(Json(source_schema(source.metadata())))
+}
 
-    Ok(Json(SpatialSchemaResponse {
+/// The layers and fields of a source, from its `vector_layers` metadata.
+pub(crate) fn source_schema(meta: &crate::sources::TileMetadata) -> SpatialSchemaResponse {
+    SpatialSchemaResponse {
         source: meta.id.clone(),
         format: meta.format.extension().to_string(),
         minzoom: meta.minzoom,
         maxzoom: meta.maxzoom,
         bounds: meta.bounds,
-        layers,
-    }))
+        layers: extract_layer_info(&meta.vector_layers),
+    }
 }
 
 /// Get statistics for a source (bounds, zoom range, layer count)

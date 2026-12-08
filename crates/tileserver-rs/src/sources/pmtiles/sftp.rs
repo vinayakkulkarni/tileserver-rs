@@ -8,8 +8,8 @@
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use pmtiles::{
-    AsyncBackend, AsyncPmTilesReader, BackendResponse, Compression as PmCompression, HashMapCache,
-    PmtError, PmtResult, TileCoord, TileType,
+    AsyncBackend, AsyncPmTilesReader, BackendResponse, HashMapCache, PmtError, PmtResult,
+    TileCoord, TileType,
 };
 use russh::client::{self, Handle};
 use russh::keys::ssh_key::{HashAlg, PublicKey};
@@ -1099,7 +1099,7 @@ impl SftpPmTilesSource {
                 header.center_zoom as f64,
             ],
         };
-        let tile_compression = convert_compression(header.tile_compression);
+        let tile_compression = super::convert_compression(header.tile_compression);
         let initial_format = tile_type_to_format(header.tile_type);
         let min_zoom = header.min_zoom;
 
@@ -1136,16 +1136,6 @@ fn log_format_resolution(
             "Source '{}': native format {:?}, serving as {:?} (serve_as override)",
             config.id, native_format, metadata_format
         );
-    }
-}
-
-fn convert_compression(compression: PmCompression) -> TileCompression {
-    match compression {
-        PmCompression::None => TileCompression::None,
-        PmCompression::Gzip => TileCompression::Gzip,
-        PmCompression::Brotli => TileCompression::Brotli,
-        PmCompression::Zstd => TileCompression::Zstd,
-        PmCompression::Unknown => TileCompression::None,
     }
 }
 
@@ -1722,32 +1712,6 @@ mod tests {
         assert_eq!(
             resolved,
             Some(PathBuf::from("/home/tester/.ssh/known_hosts"))
-        );
-    }
-
-    // ── U27: compression parity with cloud.rs ─────────────────────────
-
-    #[test]
-    fn test_convert_compression_all_variants() {
-        assert_eq!(
-            convert_compression(PmCompression::None),
-            TileCompression::None
-        );
-        assert_eq!(
-            convert_compression(PmCompression::Gzip),
-            TileCompression::Gzip
-        );
-        assert_eq!(
-            convert_compression(PmCompression::Brotli),
-            TileCompression::Brotli
-        );
-        assert_eq!(
-            convert_compression(PmCompression::Zstd),
-            TileCompression::Zstd
-        );
-        assert_eq!(
-            convert_compression(PmCompression::Unknown),
-            TileCompression::None
         );
     }
 

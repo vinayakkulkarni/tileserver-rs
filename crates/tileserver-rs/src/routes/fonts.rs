@@ -22,10 +22,15 @@ pub(crate) async fn get_fonts_list(
     State(shared): State<SharedState>,
 ) -> Result<Json<Vec<String>>, TileServerError> {
     let state = shared.load();
+    Ok(Json(list_fonts(state.fonts_dir.as_deref()).await))
+}
 
-    let fonts_dir = match &state.fonts_dir {
-        Some(dir) => dir,
-        None => return Ok(Json(Vec::new())),
+/// The font families in `fonts_dir`, sorted. A font family is a
+/// subdirectory with at least one `.pbf` glyph file. No directory, or one
+/// that cannot be read, gives an empty list.
+pub(crate) async fn list_fonts(fonts_dir: Option<&std::path::Path>) -> Vec<String> {
+    let Some(fonts_dir) = fonts_dir else {
+        return Vec::new();
     };
 
     let mut fonts = Vec::with_capacity(16);
@@ -49,8 +54,7 @@ pub(crate) async fn get_fonts_list(
 
     // Sort alphabetically for consistent output
     fonts.sort();
-
-    Ok(Json(fonts))
+    fonts
 }
 
 /// Check if a directory contains at least one .pbf file

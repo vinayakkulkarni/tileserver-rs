@@ -37,6 +37,7 @@ pub mod auth_store_sqlite;
 pub mod error;
 pub mod handlers;
 pub mod prompts;
+mod read_tools;
 pub mod resources;
 pub mod transport;
 

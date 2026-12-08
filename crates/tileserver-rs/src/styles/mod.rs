@@ -74,9 +74,7 @@ impl Style {
     /// Convert to StyleInfo for API response with optional API key
     #[must_use]
     pub fn to_info_with_key(&self, base_url: &str, key: Option<&str>) -> StyleInfo {
-        let key_query = key
-            .map(|k| format!("?key={}", urlencoding::encode(k)))
-            .unwrap_or_default();
+        let key_query = crate::sources::key_query(key);
 
         StyleInfo {
             id: self.id.clone(),

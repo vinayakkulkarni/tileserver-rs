@@ -29,6 +29,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::mcp::error::{tile_error_to_call_result, tool_error};
 use crate::mcp::prompts::{get_prompt, list_prompts};
+use crate::mcp::read_tools::{
+    self, GetCompositeTilejsonArgs, GetTileGeojsonArgs, GetWmtsCapabilitiesArgs, InspectTileArgs,
+    SourceArgs,
+};
 use crate::mcp::resources::{list_resource_templates, read_resource};
 use crate::reload::AppState;
 use crate::render::{ImageFormat, RenderOptions, StaticQueryParams, StaticType};
@@ -290,9 +294,9 @@ impl McpHandler {
 
 /// A tool-level failure, boxed: `CallToolResult` is too large to return by
 /// value in an `Err`.
-type ToolFailure = Box<CallToolResult>;
+pub(super) type ToolFailure = Box<CallToolResult>;
 
-fn fail(result: CallToolResult) -> ToolFailure {
+pub(super) fn fail(result: CallToolResult) -> ToolFailure {
     Box::new(result)
 }
 
@@ -594,6 +598,105 @@ impl McpHandler {
                 .unwrap_or_else(|failure| *failure))
         }
     }
+
+    #[tool(
+        name = "tileserver_get_tile_geojson",
+        description = "Return the features of one vector tile as a GeoJSON FeatureCollection with WGS84 longitude and latitude. Each feature has its layer in the `_layer` property. `layers` gives the feature count of every layer of the tile. Use `layer` and `limit` to get less. When `truncated` is true, call again with `offset` set to `next_offset` for the next features. Works for vector (PBF) sources."
+    )]
+    async fn tileserver_get_tile_geojson(
+        &self,
+        params: Parameters<GetTileGeojsonArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let Parameters(args) = params;
+        Ok(read_tools::tile_geojson(&self.state, args)
+            .await
+            .unwrap_or_else(|failure| *failure))
+    }
+
+    #[tool(
+        name = "tileserver_get_source_schema",
+        description = "Return the layers of a source with the name and type of each field, plus the zoom range, bounds and layer count. Use it to learn the layer and field names before you write a filter or a style."
+    )]
+    async fn tileserver_get_source_schema(
+        &self,
+        params: Parameters<SourceArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let Parameters(args) = params;
+        Ok(read_tools::source_schema(&self.state, &args).unwrap_or_else(|failure| *failure))
+    }
+
+    #[tool(
+        name = "tileserver_inspect_tile",
+        description = "Inspect one stored tile: its stored and decompressed size and, for a vector tile, the feature count, geometry types and property keys of each layer. Use it to find where a tile is heavy or which properties a layer really has. `found` is false when the source has no tile at the address."
+    )]
+    async fn tileserver_inspect_tile(
+        &self,
+        params: Parameters<InspectTileArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let Parameters(args) = params;
+        Ok(read_tools::inspect_tile(&self.state, &args)
+            .await
+            .unwrap_or_else(|failure| *failure))
+    }
+
+    #[tool(
+        name = "tileserver_get_composite_tilejson",
+        description = "Return the TileJSON of two to eight vector sources merged into one tile set: the layers of all members, the zoom range that all members have, and the tile URL `/data/{a+b}/{z}/{x}/{y}.pbf`."
+    )]
+    async fn tileserver_get_composite_tilejson(
+        &self,
+        params: Parameters<GetCompositeTilejsonArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let Parameters(args) = params;
+        Ok(read_tools::composite_tilejson(&self.state, &args).unwrap_or_else(|failure| *failure))
+    }
+
+    #[tool(
+        name = "tileserver_list_fonts",
+        description = "List the font stacks of the server and the glyph URL template. A style must use these names in `text-font`."
+    )]
+    async fn tileserver_list_fonts(
+        &self,
+        _params: Parameters<EmptyArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Ok(read_tools::list_fonts(&self.state).await)
+    }
+
+    #[tool(
+        name = "tileserver_get_wmts_capabilities",
+        description = "Return the WMTS capabilities XML of a style, for desktop GIS clients such as QGIS and ArcGIS."
+    )]
+    async fn tileserver_get_wmts_capabilities(
+        &self,
+        params: Parameters<GetWmtsCapabilitiesArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let Parameters(args) = params;
+        Ok(read_tools::wmts_capabilities(&self.state, &args).unwrap_or_else(|failure| *failure))
+    }
+
+    #[tool(
+        name = "tileserver_get_queryables",
+        description = "Return the columns of a PostgreSQL table source: the JSON Schema type of each column, whether a CQL2 filter can use it (`filterable`) and whether results can be sorted by it (`sortable`), plus the geometry column, geometry type, SRID and id column. Call it before tileserver_query_features_cql2. Requires the `postgres` feature."
+    )]
+    async fn tileserver_get_queryables(
+        &self,
+        params: Parameters<SourceArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let Parameters(args) = params;
+        let _ = args;
+        #[cfg(not(feature = "postgres"))]
+        {
+            return Ok(tool_error(
+                "tileserver_get_queryables requires the `postgres` feature; this binary was built without it",
+            ));
+        }
+        #[cfg(feature = "postgres")]
+        {
+            Ok(read_tools::queryables(&self.state, &args)
+                .await
+                .unwrap_or_else(|failure| *failure))
+        }
+    }
 }
 
 #[tool_handler]
@@ -613,6 +716,9 @@ impl ServerHandler for McpHandler {
             .with_instructions(
                 "tileserver-rs exposes vector tile sources, map styles, and a native renderer. \
                  Use tileserver_list_sources and tileserver_list_styles to discover content. \
+                 Use tileserver_get_source_schema for the layers and fields of a source, \
+                 tileserver_get_tile_geojson to read the features of a tile, and \
+                 tileserver_get_queryables before a CQL2 query. \
                  Use tileserver_render_static_map to produce preview images. \
                  Resources at tileserver://styles/{id} and tileserver://data/{id}.json mirror \
                  the introspection tools as read-only handles. \
@@ -735,7 +841,7 @@ async fn cql2_query_postgres(
 
 /// The PostgreSQL table source `source_id`, or the tool error to return.
 #[cfg(feature = "postgres")]
-fn postgres_table<'a>(
+pub(super) fn postgres_table<'a>(
     state: &'a AppState,
     source_id: &str,
     not_a_table_hint: &str,
@@ -781,6 +887,7 @@ fn feature_collection_result(
 /// The `TileMetadata` of `source` as JSON. A STAC source also gets a `stac`
 /// object with the settings that decide what its tiles show.
 fn tile_metadata(source: &dyn crate::sources::TileSource) -> serde_json::Value {
+    #[cfg_attr(not(feature = "stac"), allow(unused_mut))]
     let mut metadata = serde_json::json!(source.metadata());
     #[cfg(feature = "stac")]
     if let Some(stac) = source
@@ -1063,17 +1170,10 @@ mod stac_tests {
         .unwrap();
         let mut sources = crate::sources::SourceManager::new();
         sources.load_source(&config).await.unwrap();
-        Arc::new(AppState {
-            sources: Arc::new(sources),
-            styles: Arc::new(crate::styles::StyleManager::new()),
-            renderer: None,
-            base_url: "http://localhost:8080".into(),
-            render_base_url: "http://127.0.0.1:8080".into(),
-            ui_enabled: false,
-            fonts_dir: None,
-            files_dir: None,
-            upload_dir: None,
-        })
+        Arc::new(AppState::for_tests(
+            sources,
+            crate::styles::StyleManager::new(),
+        ))
     }
 
     fn args(value: serde_json::Value) -> SearchStacItemsArgs {
@@ -1394,17 +1494,10 @@ srid = 4326
         let sources = crate::sources::SourceManager::from_configs_with_postgres(&[], Some(&config))
             .await
             .expect("PostGIS must be reachable: set DATABASE_URL");
-        Arc::new(AppState {
-            sources: Arc::new(sources),
-            styles: Arc::new(crate::styles::StyleManager::new()),
-            renderer: None,
-            base_url: "http://localhost:8080".into(),
-            render_base_url: "http://127.0.0.1:8080".into(),
-            ui_enabled: false,
-            fonts_dir: None,
-            files_dir: None,
-            upload_dir: None,
-        })
+        Arc::new(AppState::for_tests(
+            sources,
+            crate::styles::StyleManager::new(),
+        ))
     }
 
     fn body(result: &CallToolResult) -> serde_json::Value {

@@ -1,10 +1,7 @@
 //! HTTP remote PMTiles source with in-memory header caching.
 
 use async_trait::async_trait;
-use pmtiles::{
-    AsyncPmTilesReader, Compression as PmCompression, HashMapCache, HttpBackend, TileCoord,
-    TileType,
-};
+use pmtiles::{AsyncPmTilesReader, HashMapCache, HttpBackend, TileCoord, TileType};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
@@ -95,7 +92,7 @@ impl HttpPmTilesSource {
         }
 
         // Store tile compression for later use
-        let tile_compression = convert_compression(header.tile_compression);
+        let tile_compression = super::convert_compression(header.tile_compression);
 
         // Try to extract vector_layers from PMTiles metadata JSON
         let vector_layers = match reader.get_metadata().await {
@@ -147,17 +144,6 @@ impl HttpPmTilesSource {
             tile_compression,
             native_format,
         })
-    }
-}
-
-/// Convert PMTiles compression to our compression enum
-fn convert_compression(compression: PmCompression) -> TileCompression {
-    match compression {
-        PmCompression::None => TileCompression::None,
-        PmCompression::Gzip => TileCompression::Gzip,
-        PmCompression::Brotli => TileCompression::Brotli,
-        PmCompression::Zstd => TileCompression::Zstd,
-        PmCompression::Unknown => TileCompression::None,
     }
 }
 

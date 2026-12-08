@@ -130,11 +130,7 @@ pub(crate) async fn get_style_tilejson(
     };
 
     // Build raster tile URL template with optional key
-    let key_query = query
-        .key
-        .as_ref()
-        .map(|k| format!("?key={}", urlencoding::encode(k)))
-        .unwrap_or_default();
+    let key_query = crate::sources::key_query(query.key.as_deref());
 
     let tile_url = format!(
         "{}/styles/{}/{{z}}/{{x}}/{{y}}.png{}",

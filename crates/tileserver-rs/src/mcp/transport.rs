@@ -323,17 +323,10 @@ mod tests {
     }
 
     fn minimal_shared_state() -> SharedState {
-        let state = AppState {
-            sources: Arc::new(SourceManager::from_sources(HashMap::new())),
-            styles: Arc::new(StyleManager::new()),
-            renderer: None,
-            base_url: "http://localhost:8080".to_string(),
-            render_base_url: "http://127.0.0.1:8080".to_string(),
-            ui_enabled: false,
-            fonts_dir: None,
-            files_dir: None,
-            upload_dir: None,
-        };
+        let state = AppState::for_tests(
+            SourceManager::from_sources(HashMap::new()),
+            StyleManager::new(),
+        );
         let meta = ReloadMeta {
             config_hash: "transport-test".to_string(),
             loaded_at_unix: now_unix_seconds(),
