@@ -15,6 +15,18 @@ const analytics = {
   analyticsHosts: 'docs.tileserver.app',
 };
 
+// Cloudflare Pages sent these three headers with every file. Workers static
+// assets send none of them, so the route rule below keeps them.
+const assetHeaders = {
+  'x-content-type-options': 'nosniff',
+  'referrer-policy': 'strict-origin-when-cross-origin',
+  'access-control-allow-origin': '*',
+};
+// Pages cached public/ files for four hours. Workers revalidate each request.
+const publicFileCache = {
+  'cache-control': 'public, max-age=14400, must-revalidate',
+};
+
 export default defineNuxtConfig({
   modules: [
     '@nuxt/content',
@@ -113,12 +125,16 @@ export default defineNuxtConfig({
 
   // Old URLs 301 to the page that now holds their content (see
   // config/seo.ts), so bookmarks and search indexes do not 404.
-  routeRules: Object.fromEntries(
-    Object.entries(LEGACY_REDIRECTS).map(([from, to]) => [
-      from,
-      { redirect: { to, statusCode: 301 } },
-    ]),
-  ),
+  routeRules: {
+    '/**': { headers: assetHeaders },
+    '/fonts/**': { headers: publicFileCache },
+    ...Object.fromEntries(
+      Object.entries(LEGACY_REDIRECTS).map(([from, to]) => [
+        from,
+        { redirect: { to, statusCode: 301 } },
+      ]),
+    ),
+  },
 
   future: {
     compatibilityVersion: 4,
@@ -127,9 +143,30 @@ export default defineNuxtConfig({
   compatibilityDate: '2025-07-18',
 
   nitro: {
-    preset: 'cloudflare-pages',
+    preset: 'cloudflare_module',
     cloudflare: {
+      // Nitro writes .output/server/wrangler.json from the block below, so
+      // this file is the only place that holds the Worker settings.
+      deployConfig: true,
       nodeCompat: true,
+      wrangler: {
+        name: 'tileserver-rs-docs',
+        compatibility_date: '2026-12-01',
+        // docs.tileserver.app is the only entry point. Without this, each
+        // `wrangler deploy` turns tileserver-rs-docs.<account>.workers.dev
+        // back on.
+        workers_dev: false,
+        routes: [{ pattern: 'docs.tileserver.app', custom_domain: true }],
+        // Nuxt Content keeps its page index in this D1 database.
+        d1_databases: [
+          {
+            binding: 'DB',
+            database_name: 'tileserver-rs-docs-db',
+            database_id: '97d9634c-9939-4be6-a34b-5a4d825ed72d',
+          },
+        ],
+        observability: { enabled: true },
+      },
     },
     prerender: prerenderOptions(routes),
     rollupConfig: {

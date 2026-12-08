@@ -37,15 +37,14 @@ export function pageRoutes(contentRoutes: readonly string[]): string[] {
  * Nitro prerender options. Every page is rendered to static HTML at build
  * time, so a page never depends on the runtime D1 content import (which
  * stopped part way in production and left 22 of 33 guides as 404s).
- * `autoSubfolderIndex: false` writes `x.html`, so Cloudflare Pages serves
- * `/x` and 308-redirects `/x/` to `/x`.
+ * `autoSubfolderIndex: false` writes `x.html`, so Cloudflare serves `/x`
+ * and redirects `/x/` to `/x`.
  */
 export function prerenderOptions(routes: readonly string[]) {
   return {
-    // 404.html: without it Cloudflare Pages answers unknown static paths
-    // (e.g. /_nuxt/missing.js) with index.html and status 200 (soft 404).
     routes: [...routes, '/sitemap.xml', '/404.html'],
-    // Legacy URLs are real 301s (_redirects), not meta-refresh HTML pages.
+    // Legacy URLs are real 301s from the route rules in nuxt.config.ts, not
+    // meta-refresh HTML pages.
     ignore: Object.keys(LEGACY_REDIRECTS),
     crawlLinks: true,
     autoSubfolderIndex: false,

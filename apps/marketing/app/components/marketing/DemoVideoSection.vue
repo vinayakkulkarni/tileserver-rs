@@ -2,6 +2,10 @@
   import { ExternalLink } from '@lucide/vue';
 
   const { trackCta } = useMarketingTracking();
+
+  // Bound, not a literal `src`: no file is at this path for the bundler to
+  // resolve. server/middleware/video-range.ts serves it from public/_videos/.
+  const demoVideoUrl = '/videos/tileserver-rs-demo.mp4';
 </script>
 
 <template>
@@ -30,7 +34,7 @@
     <div class="border-y border-border bg-muted/30 px-3 py-6 sm:px-6 lg:px-20">
       <video
         class="mx-auto block w-full max-w-5xl border border-border"
-        src="/videos/tileserver-rs-demo.mp4"
+        :src="demoVideoUrl"
         poster="/videos/tileserver-rs-demo-poster.jpg"
         autoplay
         muted
