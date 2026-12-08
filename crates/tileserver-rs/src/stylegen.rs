@@ -104,9 +104,7 @@ pub fn generate_style_for_vector_source(
     base_url: &str,
     key: Option<&str>,
 ) -> Value {
-    let key_query = key
-        .map(|k| format!("?key={}", urlencoding::encode(k)))
-        .unwrap_or_default();
+    let key_query = crate::sources::key_query(key);
 
     let source_obj = build_source_object(metadata, base_url, &key_query);
     let paint_layers = build_paint_layers(metadata);

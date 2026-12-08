@@ -34,7 +34,7 @@ ARG FEATURES="frontend geoparquet"
 
 WORKDIR /app
 
-RUN npm install -g pnpm@12.25.1
+RUN npm install -g pnpm@12.26.0
 
 # Copy workspace files
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./

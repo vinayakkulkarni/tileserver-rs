@@ -733,78 +733,87 @@ async fn token(State(state): State<OAuthState>, request: Request<Body>) -> Respo
     }
 }
 
+/// The form fields that the `authorization_code` grant requires.
+struct AuthCodeGrant<'a> {
+    code: &'a str,
+    verifier: &'a str,
+    client_id: &'a str,
+    redirect_uri: &'a str,
+}
+
+impl<'a> AuthCodeGrant<'a> {
+    /// # Errors
+    ///
+    /// The `invalid_request` description of the first field that is absent.
+    fn from_form(form: &'a TokenForm) -> Result<Self, &'static str> {
+        Ok(Self {
+            code: form.code.as_deref().ok_or("code is required")?,
+            verifier: form
+                .code_verifier
+                .as_deref()
+                .ok_or("code_verifier is required (PKCE S256)")?,
+            client_id: form.client_id.as_deref().ok_or("client_id is required")?,
+            redirect_uri: form
+                .redirect_uri
+                .as_deref()
+                .ok_or("redirect_uri is required")?,
+        })
+    }
+
+    /// Checks the stored authorization code against this request at the time
+    /// `now` (Unix seconds).
+    ///
+    /// # Errors
+    ///
+    /// The `invalid_grant` description when the code is expired, when it was
+    /// issued to a different client or redirect URI, or when the PKCE verifier
+    /// does not hash to the stored challenge.
+    fn verify(&self, entry: &AuthCode, now: u64) -> Result<(), &'static str> {
+        if entry.expires_at < now {
+            return Err("authorization code has expired");
+        }
+        if entry.client_id != self.client_id || entry.redirect_uri != self.redirect_uri {
+            return Err("code does not match this client/redirect");
+        }
+        let computed = URL_SAFE_NO_PAD.encode(Sha256::digest(self.verifier.as_bytes()));
+        if computed
+            .as_bytes()
+            .ct_eq(entry.code_challenge.as_bytes())
+            .unwrap_u8()
+            != 1
+        {
+            return Err("PKCE verifier does not match challenge");
+        }
+        Ok(())
+    }
+}
+
 async fn token_authorization_code(state: OAuthState, form: TokenForm) -> Response {
-    let Some(code) = form.code.as_deref() else {
-        return error_json(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "code is required",
-        );
+    let grant = match AuthCodeGrant::from_form(&form) {
+        Ok(grant) => grant,
+        Err(description) => {
+            return error_json(StatusCode::BAD_REQUEST, "invalid_request", description);
+        }
     };
-    let Some(verifier) = form.code_verifier.as_deref() else {
-        return error_json(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "code_verifier is required (PKCE S256)",
-        );
-    };
-    let Some(client_id) = form.client_id.as_deref() else {
-        return error_json(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "client_id is required",
-        );
-    };
-    let Some(redirect_uri) = form.redirect_uri.as_deref() else {
-        return error_json(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "redirect_uri is required",
-        );
-    };
-    if let Err(resp) = authenticate_client(&state, client_id, form.client_secret.as_deref()).await {
+    if let Err(resp) =
+        authenticate_client(&state, grant.client_id, form.client_secret.as_deref()).await
+    {
         return *resp;
     }
 
-    let entry = match take_auth_code(&state, code).await {
-        Ok(e) => e,
+    let entry = match take_auth_code(&state, grant.code).await {
+        Ok(Some(entry)) => entry,
+        Ok(None) => {
+            return error_json(
+                StatusCode::BAD_REQUEST,
+                "invalid_grant",
+                "unknown or already-used authorization code",
+            );
+        }
         Err(e) => return backend_error_response(&e),
     };
-    let Some(entry) = entry else {
-        return error_json(
-            StatusCode::BAD_REQUEST,
-            "invalid_grant",
-            "unknown or already-used authorization code",
-        );
-    };
-    if entry.expires_at < now_secs() {
-        return error_json(
-            StatusCode::BAD_REQUEST,
-            "invalid_grant",
-            "authorization code has expired",
-        );
-    }
-    if entry.client_id != client_id || entry.redirect_uri != redirect_uri {
-        return error_json(
-            StatusCode::BAD_REQUEST,
-            "invalid_grant",
-            "code does not match this client/redirect",
-        );
-    }
-
-    let digest = Sha256::digest(verifier.as_bytes());
-    let computed = URL_SAFE_NO_PAD.encode(digest);
-    if computed
-        .as_bytes()
-        .ct_eq(entry.code_challenge.as_bytes())
-        .unwrap_u8()
-        != 1
-    {
-        return error_json(
-            StatusCode::BAD_REQUEST,
-            "invalid_grant",
-            "PKCE verifier does not match challenge",
-        );
+    if let Err(description) = grant.verify(&entry, now_secs()) {
+        return error_json(StatusCode::BAD_REQUEST, "invalid_grant", description);
     }
 
     let access_token = match issue_access_token(&state, &entry.client_id, &entry.scope) {
@@ -1115,6 +1124,109 @@ mod tests {
             derive_public_key_pem(b"not a key"),
             Err(OAuthError::PrivateKey(_))
         ));
+    }
+
+    fn auth_code_form() -> TokenForm {
+        TokenForm {
+            grant_type: "authorization_code".to_string(),
+            code: Some("the-code".to_string()),
+            redirect_uri: Some("https://app.example/cb".to_string()),
+            client_id: Some("client-1".to_string()),
+            code_verifier: Some(RFC7636_VERIFIER.to_string()),
+            refresh_token: None,
+            client_secret: None,
+        }
+    }
+
+    /// The verifier and its S256 challenge from RFC 7636, Appendix B.
+    const RFC7636_VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    const RFC7636_CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+
+    fn stored_code() -> AuthCode {
+        AuthCode {
+            client_id: "client-1".to_string(),
+            redirect_uri: "https://app.example/cb".to_string(),
+            code_challenge: RFC7636_CHALLENGE.to_string(),
+            scope: "mcp".to_string(),
+            expires_at: 1_000,
+        }
+    }
+
+    #[test]
+    fn auth_code_grant_reads_the_four_required_fields() {
+        let form = auth_code_form();
+        let grant = AuthCodeGrant::from_form(&form).expect("all fields are present");
+        assert_eq!(grant.code, "the-code");
+        assert_eq!(grant.verifier, RFC7636_VERIFIER);
+        assert_eq!(grant.client_id, "client-1");
+        assert_eq!(grant.redirect_uri, "https://app.example/cb");
+    }
+
+    #[test]
+    fn auth_code_grant_names_the_first_absent_field() {
+        let mut form = auth_code_form();
+        form.redirect_uri = None;
+        assert_eq!(
+            AuthCodeGrant::from_form(&form).err(),
+            Some("redirect_uri is required")
+        );
+        form.client_id = None;
+        assert_eq!(
+            AuthCodeGrant::from_form(&form).err(),
+            Some("client_id is required")
+        );
+        form.code_verifier = None;
+        assert_eq!(
+            AuthCodeGrant::from_form(&form).err(),
+            Some("code_verifier is required (PKCE S256)")
+        );
+        form.code = None;
+        assert_eq!(
+            AuthCodeGrant::from_form(&form).err(),
+            Some("code is required")
+        );
+    }
+
+    #[test]
+    fn auth_code_verify_accepts_the_rfc7636_pair_until_expiry() {
+        let form = auth_code_form();
+        let grant = AuthCodeGrant::from_form(&form).unwrap();
+        assert_eq!(grant.verify(&stored_code(), 999), Ok(()));
+        assert_eq!(
+            grant.verify(&stored_code(), 1_000),
+            Ok(()),
+            "the check is `expires_at < now`"
+        );
+        assert_eq!(
+            grant.verify(&stored_code(), 1_001),
+            Err("authorization code has expired")
+        );
+    }
+
+    #[test]
+    fn auth_code_verify_rejects_another_client_or_redirect() {
+        let form = auth_code_form();
+        let grant = AuthCodeGrant::from_form(&form).unwrap();
+        let mismatch = Err("code does not match this client/redirect");
+
+        let mut other_client = stored_code();
+        other_client.client_id = "client-2".to_string();
+        assert_eq!(grant.verify(&other_client, 0), mismatch);
+
+        let mut other_redirect = stored_code();
+        other_redirect.redirect_uri = "https://app.example/cb/".to_string();
+        assert_eq!(grant.verify(&other_redirect, 0), mismatch);
+    }
+
+    #[test]
+    fn auth_code_verify_rejects_a_verifier_that_does_not_hash_to_the_challenge() {
+        let mut form = auth_code_form();
+        form.code_verifier = Some(format!("{RFC7636_VERIFIER}x"));
+        let grant = AuthCodeGrant::from_form(&form).unwrap();
+        assert_eq!(
+            grant.verify(&stored_code(), 0),
+            Err("PKCE verifier does not match challenge")
+        );
     }
 
     #[test]

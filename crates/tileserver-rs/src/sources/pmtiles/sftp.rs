@@ -8,8 +8,8 @@
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use pmtiles::{
-    AsyncBackend, AsyncPmTilesReader, BackendResponse, Compression as PmCompression, HashMapCache,
-    PmtError, PmtResult, TileCoord, TileType,
+    AsyncBackend, AsyncPmTilesReader, BackendResponse, HashMapCache, PmtError, PmtResult,
+    TileCoord, TileType,
 };
 use russh::client::{self, Handle};
 use russh::keys::ssh_key::{HashAlg, PublicKey};
@@ -1099,7 +1099,7 @@ impl SftpPmTilesSource {
                 header.center_zoom as f64,
             ],
         };
-        let tile_compression = convert_compression(header.tile_compression);
+        let tile_compression = super::convert_compression(header.tile_compression);
         let initial_format = tile_type_to_format(header.tile_type);
         let min_zoom = header.min_zoom;
 
@@ -1136,16 +1136,6 @@ fn log_format_resolution(
             "Source '{}': native format {:?}, serving as {:?} (serve_as override)",
             config.id, native_format, metadata_format
         );
-    }
-}
-
-fn convert_compression(compression: PmCompression) -> TileCompression {
-    match compression {
-        PmCompression::None => TileCompression::None,
-        PmCompression::Gzip => TileCompression::Gzip,
-        PmCompression::Brotli => TileCompression::Brotli,
-        PmCompression::Zstd => TileCompression::Zstd,
-        PmCompression::Unknown => TileCompression::None,
     }
 }
 
@@ -1725,32 +1715,6 @@ mod tests {
         );
     }
 
-    // ── U27: compression parity with cloud.rs ─────────────────────────
-
-    #[test]
-    fn test_convert_compression_all_variants() {
-        assert_eq!(
-            convert_compression(PmCompression::None),
-            TileCompression::None
-        );
-        assert_eq!(
-            convert_compression(PmCompression::Gzip),
-            TileCompression::Gzip
-        );
-        assert_eq!(
-            convert_compression(PmCompression::Brotli),
-            TileCompression::Brotli
-        );
-        assert_eq!(
-            convert_compression(PmCompression::Zstd),
-            TileCompression::Zstd
-        );
-        assert_eq!(
-            convert_compression(PmCompression::Unknown),
-            TileCompression::None
-        );
-    }
-
     // ── U28–U29: from_url error paths ─────────────────────────────────
 
     fn make_config(path: &str) -> SourceConfig {
@@ -2249,5 +2213,49 @@ mod tests {
         seek_to(&mut cursor, 3).await.unwrap();
         let bytes = read_range_into_buf(&mut cursor, 4).await.unwrap();
         assert_eq!(bytes.as_ref(), b"3456");
+    }
+    // ── SSH algorithm set of the russh build ──────────────────────────
+
+    /// russh 0.66 put most algorithms behind crate features. We build it
+    /// with `default-features = false`, so a missing feature removes an
+    /// algorithm with no compile error. A server that allows only AES-GCM,
+    /// or that has only an ECDSA host key, must still connect.
+    #[test]
+    fn ssh_build_offers_the_common_algorithms() {
+        let preferred = russh::Preferred::DEFAULT;
+        let ciphers: Vec<&str> = preferred.cipher.iter().map(AsRef::as_ref).collect();
+        let kex: Vec<&str> = preferred.kex.iter().map(AsRef::as_ref).collect();
+        let keys: Vec<String> = preferred.key.iter().map(ToString::to_string).collect();
+
+        for name in [
+            "chacha20-poly1305@openssh.com",
+            "aes256-gcm@openssh.com",
+            "aes256-ctr",
+            "aes128-ctr",
+        ] {
+            assert!(
+                ciphers.contains(&name),
+                "cipher {name} missing: {ciphers:?}"
+            );
+        }
+        for name in [
+            "curve25519-sha256",
+            "mlkem768x25519-sha256",
+            "diffie-hellman-group14-sha256",
+            "diffie-hellman-group16-sha512",
+        ] {
+            assert!(kex.contains(&name), "key exchange {name} missing: {kex:?}");
+        }
+        for name in [
+            "ssh-ed25519",
+            "ecdsa-sha2-nistp256",
+            "ecdsa-sha2-nistp384",
+            "ecdsa-sha2-nistp521",
+        ] {
+            assert!(
+                keys.iter().any(|k| k == name),
+                "host key {name} missing: {keys:?}"
+            );
+        }
     }
 }

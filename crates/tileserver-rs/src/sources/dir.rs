@@ -184,7 +184,7 @@ impl DirSource {
 }
 
 /// Detect gzip framing on raw tile bytes (matches the MBTiles source policy).
-fn detect_compression(data: &[u8]) -> TileCompression {
+pub(super) fn detect_compression(data: &[u8]) -> TileCompression {
     if data.len() >= 2 && data[0] == 0x1f && data[1] == 0x8b {
         TileCompression::Gzip
     } else {
@@ -308,12 +308,12 @@ fn bounds_from_tiles(z: u8, tiles: &[(u32, u32)], tms: bool) -> Option<[f64; 4]>
 }
 
 /// Web Mercator tile column → longitude (degrees) of its western edge.
-fn tile_x_to_lon(x: u32, z: u8) -> f64 {
+pub(super) fn tile_x_to_lon(x: u32, z: u8) -> f64 {
     f64::from(x) / f64::from(1u32 << z) * 360.0 - 180.0
 }
 
 /// Web Mercator tile row → latitude (degrees) of its northern edge.
-fn tile_y_to_lat(y: u32, z: u8) -> f64 {
+pub(super) fn tile_y_to_lat(y: u32, z: u8) -> f64 {
     let n = std::f64::consts::PI * (1.0 - 2.0 * f64::from(y) / f64::from(1u32 << z));
     n.sinh().atan().to_degrees()
 }

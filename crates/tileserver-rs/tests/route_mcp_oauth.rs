@@ -322,6 +322,114 @@ async fn oauth_token_rejects_wrong_pkce_verifier() {
     assert_eq!(body["error"], "invalid_grant");
 }
 
+/// POST a form to `/token`. Returns the status and the JSON body.
+async fn post_token(server: &TestServer, fields: &[(&str, &str)]) -> (StatusCode, Value) {
+    let form = serde_urlencoded::to_string(fields).expect("encode form");
+    let resp = server
+        .post("/token")
+        .content_type("application/x-www-form-urlencoded")
+        .bytes(form.into_bytes().into())
+        .await;
+    (resp.status_code(), resp.json())
+}
+
+const TEST_VERIFIER: &str = "verifier-must-be-43-or-more-chars-aaaaaaaaaaaaaaaaaaa";
+
+#[tokio::test]
+async fn oauth_token_names_the_absent_code_verifier() {
+    let server = test_server(test_state());
+    let client_id = register_client(&server).await;
+    let code = approve_and_get_code(&server, &client_id, &pkce_challenge(TEST_VERIFIER), "s").await;
+
+    let (status, body) = post_token(
+        &server,
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", TEST_REDIRECT),
+            ("client_id", &client_id),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "invalid_request");
+    assert_eq!(
+        body["error_description"],
+        "code_verifier is required (PKCE S256)"
+    );
+}
+
+#[tokio::test]
+async fn oauth_token_rejects_a_code_that_was_used_before() {
+    let server = test_server(test_state());
+    let client_id = register_client(&server).await;
+    let code = approve_and_get_code(&server, &client_id, &pkce_challenge(TEST_VERIFIER), "s").await;
+    let fields = [
+        ("grant_type", "authorization_code"),
+        ("code", code.as_str()),
+        ("redirect_uri", TEST_REDIRECT),
+        ("client_id", client_id.as_str()),
+        ("code_verifier", TEST_VERIFIER),
+    ];
+
+    let (first, _) = post_token(&server, &fields).await;
+    assert_eq!(first, StatusCode::OK);
+
+    let (second, body) = post_token(&server, &fields).await;
+    assert_eq!(second, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "invalid_grant");
+    assert_eq!(
+        body["error_description"],
+        "unknown or already-used authorization code"
+    );
+}
+
+#[tokio::test]
+async fn oauth_token_rejects_a_redirect_uri_the_code_was_not_issued_for() {
+    let server = test_server(test_state());
+    let client_id = register_client(&server).await;
+    let code = approve_and_get_code(&server, &client_id, &pkce_challenge(TEST_VERIFIER), "s").await;
+
+    let (status, body) = post_token(
+        &server,
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", "https://attacker.example/cb"),
+            ("client_id", &client_id),
+            ("code_verifier", TEST_VERIFIER),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "invalid_grant");
+    assert_eq!(
+        body["error_description"],
+        "code does not match this client/redirect"
+    );
+}
+
+#[tokio::test]
+async fn oauth_token_rejects_a_client_id_that_is_not_registered() {
+    let server = test_server(test_state());
+    let client_id = register_client(&server).await;
+    let code = approve_and_get_code(&server, &client_id, &pkce_challenge(TEST_VERIFIER), "s").await;
+
+    let (status, body) = post_token(
+        &server,
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", TEST_REDIRECT),
+            ("client_id", "no-such-client"),
+            ("code_verifier", TEST_VERIFIER),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["error"], "invalid_client");
+}
+
 #[tokio::test]
 async fn oauth_token_refresh_grant_returns_new_access_token() {
     let server = test_server(test_state());

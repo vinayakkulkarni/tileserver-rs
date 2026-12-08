@@ -20,7 +20,7 @@ pub mod pmtiles;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 #[cfg(feature = "stac")]
-pub mod search_cache;
+pub(crate) mod search_cache;
 #[cfg(feature = "stac")]
 pub mod stac;
 pub mod tar;
@@ -174,6 +174,35 @@ pub struct TileJson {
     pub encoding: Option<String>,
 }
 
+/// The `?key=...` suffix for a URL the server hands out, or an empty string
+/// when the request has no API key.
+#[must_use]
+pub fn key_query(key: Option<&str>) -> String {
+    key.map(|k| format!("?key={}", urlencoding::encode(k)))
+        .unwrap_or_default()
+}
+
+/// Convert an XYZ tile to its WGS-84 bounding box `[west, south, east, north]`.
+///
+/// Uses the standard Web Mercator tile→lonlat conversion. The result is the
+/// geographic extent covered by a single tile, used for STAC bbox search and for the
+/// DuckDB and GeoParquet tile queries.
+#[must_use]
+pub fn tile_to_wgs84_bbox(z: u8, x: u32, y: u32) -> [f64; 4] {
+    let n = 2f64.powi(i32::from(z));
+    let lon_west = f64::from(x) / n * 360.0 - 180.0;
+    let lon_east = f64::from(x + 1) / n * 360.0 - 180.0;
+    let lat_north = (std::f64::consts::PI * (1.0 - 2.0 * f64::from(y) / n))
+        .sinh()
+        .atan()
+        .to_degrees();
+    let lat_south = (std::f64::consts::PI * (1.0 - 2.0 * f64::from(y + 1) / n))
+        .sinh()
+        .atan()
+        .to_degrees();
+    [lon_west, lat_south, lon_east, lat_north]
+}
+
 impl TileMetadata {
     /// Convert to TileJSON format
     #[must_use]
@@ -184,9 +213,7 @@ impl TileMetadata {
     /// Convert to TileJSON format with optional API key
     #[must_use]
     pub fn to_tilejson_with_key(&self, base_url: &str, key: Option<&str>) -> TileJson {
-        let key_query = key
-            .map(|k| format!("?key={}", urlencoding::encode(k)))
-            .unwrap_or_default();
+        let key_query = key_query(key);
 
         let tile_url = format!(
             "{}/data/{}/{{z}}/{{x}}/{{y}}.{}{}",

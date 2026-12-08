@@ -534,170 +534,55 @@ impl SourceManager {
             .get(id)
             .ok_or_else(|| TileServerError::SourceNotFound(id.to_string()))?;
 
-        let started = std::time::Instant::now();
-        let format = source.format();
-        // Classify once. Deciding before the cache wrapper matters: `get_tile`
-        // already does cache, preset and metrics, so delegating to it from
-        // inside this wrapper would run all three twice.
-        //
-        // The classification runs in its own scope because `&dyn Any` is not
-        // `Send` (`dyn Any` carries no `Sync` bound), so it must not be alive
-        // across an `.await` in an axum handler future. Only the `Copy` enum
-        // leaves this block.
-        #[derive(Clone, Copy)]
-        enum Kind {
-            Cog,
-            #[cfg(feature = "dem")]
-            Dem,
-            #[cfg(feature = "postgres")]
-            OutDb,
-            Other,
-        }
-
-        let kind = {
-            let any = source.as_ref().as_any();
-            if any.is::<CogSource>() {
-                Kind::Cog
-            } else {
-                #[cfg(feature = "dem")]
-                if any.is::<crate::sources::dem::DemSource>() {
-                    Kind::Dem
-                } else {
-                    #[cfg(feature = "postgres")]
-                    if any.is::<PostgresOutDbRasterSource>() {
-                        Kind::OutDb
-                    } else {
-                        Kind::Other
-                    }
-                    #[cfg(not(feature = "postgres"))]
-                    Kind::Other
-                }
-                #[cfg(not(feature = "dem"))]
-                {
-                    #[cfg(feature = "postgres")]
-                    if any.is::<PostgresOutDbRasterSource>() {
-                        Kind::OutDb
-                    } else {
-                        Kind::Other
-                    }
-                    #[cfg(not(feature = "postgres"))]
-                    Kind::Other
-                }
-            }
-        };
-
-        #[cfg(not(feature = "postgres"))]
-        let _ = query_params;
-
-        if matches!(kind, Kind::Other) {
+        // Classify before the cache wrapper. `get_tile` already does cache,
+        // preset and metrics, so a call to it from inside this wrapper would
+        // run all three twice.
+        let Some(raster) = RasterSource::of(source.as_ref()) else {
             // Vector and anything else: the standard path owns cache, preset
             // and metrics.
             return self.get_tile(id, z, x, y).await;
-        }
-
-        // A raster tile is deterministic in `(source_id, z, x, y, encoding,
-        // filter)` for a given render configuration, exactly like a vector
-        // tile, so the same global cache and the same key apply.
-        //
-        // That configuration is the caveat. `tile_size` is fixed at 256 by the
-        // tile route, but `resampling` is client-controlled (`?resampling=`),
-        // and out-db rasters additionally take the query string as SQL
-        // parameters. Neither is a component of `TileCacheKey`, so the key
-        // cannot tell a nearest render from a cubic one; caching both under
-        // one key would serve the wrong bytes.
-        //
-        // Extending the public key type would fix that at the root, but it is a
-        // breaking change to `tileserver_rs::cache::TileCacheKey`, so instead
-        // this caches only the canonical render and lets requests varying those
-        // inputs bypass the source-level cache. They stay covered one level up:
-        // the route cache keys on `request_variant`, a hash of the whole sorted
-        // query string, so its `?resampling=cubic` entry can never serve a
-        // `?resampling=nearest` request.
-        let params_present = query_params
-            .as_ref()
-            .and_then(serde_json::Value::as_object)
-            .is_some_and(|query| !query.is_empty());
-
-        #[cfg(feature = "postgres")]
-        let params_vary = matches!(kind, Kind::OutDb) && params_present;
-        #[cfg(not(feature = "postgres"))]
-        let params_vary = {
-            let _ = params_present;
-            false
         };
 
-        let canonical = tile_size == 256 && resampling.is_none() && !params_vary;
+        let started = std::time::Instant::now();
+        let format = source.format();
+        let cache = self
+            .global_cache
+            .as_ref()
+            .filter(|_| raster.is_canonical(tile_size, resampling, query_params.as_ref()));
+        let cache_key = cache.map(|_| crate::cache::TileCacheKey {
+            source_id: id.into(),
+            z,
+            x,
+            y,
+            encoding: crate::sources::TileCompression::None,
+            filter: self.preset_hash(id),
+        });
 
-        let cache_key =
-            (self.global_cache.is_some() && canonical).then(|| crate::cache::TileCacheKey {
-                source_id: id.into(),
-                z,
-                x,
-                y,
-                encoding: crate::sources::TileCompression::None,
-                filter: self.preset_hash(id),
-            });
-
-        if let (Some(cache), Some(key)) = (&self.global_cache, cache_key.as_ref())
-            && let Some(cached) = cache.get(key).await
-        {
-            crate::metrics::cache_hit_recorded(id);
-            crate::metrics::tile_request_recorded(crate::metrics::TileEvent {
-                source: id,
-                format,
-                z,
-                x,
-                y,
-                bytes: cached.data.len(),
-                duration: started.elapsed(),
-                outcome: crate::metrics::TileOutcome::Hit,
-            });
-            return Ok(Some(cached));
-        }
-        if self.global_cache.is_some() && canonical {
+        if let (Some(cache), Some(key)) = (cache, cache_key.as_ref()) {
+            if let Some(cached) = cache.get(key).await {
+                crate::metrics::cache_hit_recorded(id);
+                crate::metrics::tile_request_recorded(crate::metrics::TileEvent {
+                    source: id,
+                    format,
+                    z,
+                    x,
+                    y,
+                    bytes: cached.data.len(),
+                    duration: started.elapsed(),
+                    outcome: crate::metrics::TileOutcome::Hit,
+                });
+                return Ok(Some(cached));
+            }
             crate::metrics::cache_miss_recorded(id);
         }
 
-        let rendered = match kind {
-            Kind::Cog => {
-                let cog = source
-                    .as_ref()
-                    .as_any()
-                    .downcast_ref::<CogSource>()
-                    .expect("Kind::Cog implies a CogSource");
-                let resample = resampling.unwrap_or(cog.resampling());
-                cog.get_tile_with_resampling(z, x, y, tile_size, resample)
-                    .await
-            }
-            #[cfg(feature = "dem")]
-            Kind::Dem => {
-                let dem = source
-                    .as_ref()
-                    .as_any()
-                    .downcast_ref::<crate::sources::dem::DemSource>()
-                    .expect("Kind::Dem implies a DemSource");
-                dem.get_tile_sized(z, x, y, tile_size).await
-            }
-            #[cfg(feature = "postgres")]
-            Kind::OutDb => {
-                let outdb = source
-                    .as_ref()
-                    .as_any()
-                    .downcast_ref::<PostgresOutDbRasterSource>()
-                    .expect("Kind::OutDb implies a PostgresOutDbRasterSource");
-                outdb
-                    .get_tile_with_params(z, x, y, tile_size, resampling, query_params)
-                    .await
-            }
-            Kind::Other => self.get_tile(id, z, x, y).await,
-        };
-
+        let rendered = raster
+            .render(z, x, y, tile_size, resampling, query_params)
+            .await;
         record_uncached(id, format, z, x, y, started, &rendered);
         let tile = rendered?;
 
-        if let (Some(cache), Some(key)) = (&self.global_cache, cache_key)
-            && let Some(ref tile) = tile
-        {
+        if let (Some(cache), Some(key), Some(tile)) = (cache, cache_key, tile.as_ref()) {
             cache.insert(key, tile.clone()).await;
         }
         Ok(tile)
@@ -769,6 +654,113 @@ impl SourceManager {
 impl Default for SourceManager {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// A source that renders raster tiles itself, with its concrete type.
+///
+/// The downcast happens once, in [`RasterSource::of`]. `&dyn Any` is not
+/// `Send`, so it must not be alive across an `.await` in an axum handler
+/// future; the references in this enum are.
+#[cfg(feature = "raster")]
+enum RasterSource<'a> {
+    Cog(&'a CogSource),
+    #[cfg(feature = "dem")]
+    Dem(&'a crate::sources::dem::DemSource),
+    #[cfg(feature = "postgres")]
+    OutDb(&'a PostgresOutDbRasterSource),
+}
+
+#[cfg(feature = "raster")]
+impl<'a> RasterSource<'a> {
+    /// `None` for a source that takes the standard tile path (vector tiles
+    /// and every other source type).
+    fn of(source: &'a dyn TileSource) -> Option<Self> {
+        let any = source.as_any();
+        if let Some(cog) = any.downcast_ref() {
+            return Some(Self::Cog(cog));
+        }
+        #[cfg(feature = "dem")]
+        if let Some(dem) = any.downcast_ref() {
+            return Some(Self::Dem(dem));
+        }
+        #[cfg(feature = "postgres")]
+        if let Some(outdb) = any.downcast_ref() {
+            return Some(Self::OutDb(outdb));
+        }
+        None
+    }
+
+    /// True when the query string changes the render. Only out-db rasters
+    /// take the query string, as SQL parameters.
+    fn takes_query_params(&self) -> bool {
+        match self {
+            #[cfg(feature = "postgres")]
+            Self::OutDb(_) => true,
+            _ => false,
+        }
+    }
+
+    /// True for the one render of a tile that the global tile cache can hold.
+    ///
+    /// A raster tile is deterministic in `(source_id, z, x, y, encoding,
+    /// filter)` for a given render configuration, exactly like a vector
+    /// tile, so the same global cache and the same key apply.
+    ///
+    /// That configuration is the caveat. `tile_size` is fixed at 256 by the
+    /// tile route, but `resampling` is client-controlled (`?resampling=`),
+    /// and out-db rasters additionally take the query string as SQL
+    /// parameters. Neither is a component of `TileCacheKey`, so the key
+    /// cannot tell a nearest render from a cubic one; caching both under
+    /// one key would serve the wrong bytes.
+    ///
+    /// Extending the public key type would fix that at the root, but it is a
+    /// breaking change to `tileserver_rs::cache::TileCacheKey`, so instead
+    /// only the canonical render is cached and requests varying those
+    /// inputs bypass the source-level cache. They stay covered one level up:
+    /// the route cache keys on `request_variant`, a hash of the whole sorted
+    /// query string, so its `?resampling=cubic` entry can never serve a
+    /// `?resampling=nearest` request.
+    fn is_canonical(
+        &self,
+        tile_size: u32,
+        resampling: Option<ResamplingMethod>,
+        query_params: Option<&serde_json::Value>,
+    ) -> bool {
+        let params_vary = self.takes_query_params()
+            && query_params
+                .and_then(serde_json::Value::as_object)
+                .is_some_and(|query| !query.is_empty());
+        tile_size == 256 && resampling.is_none() && !params_vary
+    }
+
+    async fn render(
+        self,
+        z: u8,
+        x: u32,
+        y: u32,
+        tile_size: u32,
+        resampling: Option<ResamplingMethod>,
+        query_params: Option<serde_json::Value>,
+    ) -> crate::error::Result<Option<crate::sources::TileData>> {
+        #[cfg(not(feature = "postgres"))]
+        let _ = query_params;
+
+        match self {
+            Self::Cog(cog) => {
+                let resample = resampling.unwrap_or(cog.resampling());
+                cog.get_tile_with_resampling(z, x, y, tile_size, resample)
+                    .await
+            }
+            #[cfg(feature = "dem")]
+            Self::Dem(dem) => dem.get_tile_sized(z, x, y, tile_size).await,
+            #[cfg(feature = "postgres")]
+            Self::OutDb(outdb) => {
+                outdb
+                    .get_tile_with_params(z, x, y, tile_size, resampling, query_params)
+                    .await
+            }
+        }
     }
 }
 
@@ -1823,5 +1815,174 @@ mod tests {
             filter: 0,
         };
         assert!(cache.get(&key).await.is_none(), "None must not be cached");
+    }
+    /// A z11 tile inside the footprint of the `data/raster/test-*.cog.tif`
+    /// fixtures (lon -122.5..-122.3, lat 37.7..37.9).
+    #[cfg(feature = "raster")]
+    const COVER: (u8, u32, u32) = (11, 327, 791);
+
+    #[cfg(feature = "raster")]
+    fn raster_fixture(id: &str, source_type: &str, file: &str) -> SourceConfig {
+        toml::from_str(&format!(
+            "id = \"{id}\"\ntype = \"{source_type}\"\npath = \"{}/../../data/raster/{file}\"",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap()
+    }
+
+    /// A manager with the RGB COG fixture as source `rgb`, and its tile cache.
+    #[cfg(feature = "raster")]
+    async fn cog_manager() -> (SourceManager, Arc<crate::cache::TileCache>) {
+        let cache = Arc::new(crate::cache::TileCache::new(8, 3600));
+        let mut mgr = SourceManager::new().with_cache(Arc::clone(&cache));
+        mgr.load_source(&raster_fixture("rgb", "cog", "test-rgb.cog.tif"))
+            .await
+            .unwrap();
+        (mgr, cache)
+    }
+
+    /// The key that the canonical render of [`COVER`] has in the tile cache.
+    #[cfg(feature = "raster")]
+    fn cover_key(id: &str) -> crate::cache::TileCacheKey {
+        crate::cache::TileCacheKey {
+            source_id: id.into(),
+            z: COVER.0,
+            x: COVER.1,
+            y: COVER.2,
+            encoding: TileCompression::None,
+            filter: 0,
+        }
+    }
+
+    /// Width and height from the IHDR chunk of a PNG.
+    #[cfg(feature = "raster")]
+    fn png_size(png: &[u8]) -> (u32, u32) {
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "not a PNG");
+        let be = |at: usize| u32::from_be_bytes([png[at], png[at + 1], png[at + 2], png[at + 3]]);
+        (be(16), be(20))
+    }
+
+    #[cfg(feature = "raster")]
+    #[tokio::test]
+    async fn raster_source_is_some_only_for_a_source_that_renders_rasters() {
+        let (mgr, _) = cog_manager().await;
+        let cog = mgr.get("rgb").unwrap();
+        assert!(matches!(
+            RasterSource::of(cog.as_ref()),
+            Some(RasterSource::Cog(_))
+        ));
+
+        let vector = MockSource::new("vec");
+        assert!(RasterSource::of(&vector).is_none());
+    }
+
+    #[cfg(feature = "raster")]
+    #[tokio::test]
+    async fn only_the_256_px_render_with_no_resampling_is_canonical() {
+        let (mgr, _) = cog_manager().await;
+        let raster = RasterSource::of(mgr.get("rgb").unwrap().as_ref()).unwrap();
+        let query = serde_json::json!({ "year": "2024" });
+
+        assert!(raster.is_canonical(256, None, None));
+        assert!(!raster.is_canonical(512, None, None));
+        assert!(!raster.is_canonical(256, Some(ResamplingMethod::Cubic), None));
+        assert!(
+            raster.is_canonical(256, None, Some(&query)),
+            "a COG does not read the query string"
+        );
+    }
+
+    #[cfg(feature = "raster")]
+    #[tokio::test]
+    async fn canonical_cog_render_is_stored_under_the_tile_cache_key() {
+        let (mgr, cache) = cog_manager().await;
+        let (z, x, y) = COVER;
+        assert!(cache.get(&cover_key("rgb")).await.is_none());
+
+        let first = mgr
+            .get_raster_tile_with_params("rgb", z, x, y, 256, None, None)
+            .await
+            .unwrap()
+            .expect("the tile is inside the fixture");
+        assert_eq!(png_size(&first.data), (256, 256));
+
+        let stored = cache
+            .get(&cover_key("rgb"))
+            .await
+            .expect("the canonical render is in the cache");
+        assert_eq!(stored.data, first.data);
+
+        let second = mgr
+            .get_raster_tile_with_params("rgb", z, x, y, 256, None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.data, first.data);
+    }
+
+    /// A query string does not change a COG render, so it must not stop the
+    /// cache.
+    #[cfg(feature = "raster")]
+    #[tokio::test]
+    async fn cog_render_with_a_query_string_is_cached() {
+        let (mgr, cache) = cog_manager().await;
+        let (z, x, y) = COVER;
+        let query = serde_json::json!({ "year": "2024" });
+        mgr.get_raster_tile_with_params("rgb", z, x, y, 256, None, Some(query))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(cache.get(&cover_key("rgb")).await.is_some());
+    }
+
+    /// `resampling` and `tile_size` are not in the cache key. A render that
+    /// sets one of them must not be stored under the canonical key.
+    #[cfg(feature = "raster")]
+    #[tokio::test]
+    async fn cog_render_that_varies_resampling_or_size_bypasses_the_cache() {
+        let (mgr, cache) = cog_manager().await;
+        let (z, x, y) = COVER;
+
+        let nearest = Some(ResamplingMethod::Nearest);
+        let tile = mgr
+            .get_raster_tile_with_params("rgb", z, x, y, 256, nearest, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(png_size(&tile.data), (256, 256));
+        assert!(cache.get(&cover_key("rgb")).await.is_none());
+
+        let retina = mgr
+            .get_raster_tile_with_params("rgb", z, x, y, 512, None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(png_size(&retina.data), (512, 512));
+        assert!(cache.get(&cover_key("rgb")).await.is_none());
+    }
+
+    #[cfg(feature = "dem")]
+    #[tokio::test]
+    async fn canonical_dem_render_is_stored_under_the_tile_cache_key() {
+        let cache = Arc::new(crate::cache::TileCache::new(8, 3600));
+        let mut mgr = SourceManager::new().with_cache(Arc::clone(&cache));
+        mgr.load_source(&raster_fixture("dem", "dem", "test-dem.cog.tif"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            RasterSource::of(mgr.get("dem").unwrap().as_ref()),
+            Some(RasterSource::Dem(_))
+        ));
+
+        let (z, x, y) = COVER;
+        let tile = mgr
+            .get_raster_tile_with_params("dem", z, x, y, 256, None, None)
+            .await
+            .unwrap()
+            .expect("the tile is inside the fixture");
+        assert_eq!(png_size(&tile.data), (256, 256));
+
+        let stored = cache.get(&cover_key("dem")).await.expect("cached");
+        assert_eq!(stored.data, tile.data);
     }
 }

@@ -19,6 +19,15 @@ mod render;
 mod spatial;
 mod styles;
 
+// Route logic that the MCP tools reuse, so a tool and its route give the
+// same answer.
+#[cfg(feature = "mcp")]
+pub(crate) use data::{LayerFeatures, mvt_features, vector_tile_raw};
+#[cfg(feature = "mcp")]
+pub(crate) use fonts::list_fonts;
+#[cfg(feature = "mcp")]
+pub(crate) use spatial::source_schema;
+
 use axum::{
     Json, Router,
     extract::{Query, State},
@@ -191,11 +200,7 @@ async fn get_index_json(
     let state = shared.load();
     let mut entries = Vec::with_capacity(state.sources.len() + state.styles.len());
 
-    let key_query = query
-        .key
-        .as_ref()
-        .map(|k| format!("?key={}", urlencoding::encode(k)))
-        .unwrap_or_default();
+    let key_query = crate::sources::key_query(query.key.as_deref());
 
     for metadata in state.sources.all_metadata() {
         entries.push(IndexEntry::Data(Box::new(

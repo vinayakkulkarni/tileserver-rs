@@ -609,7 +609,7 @@ async fn search_stac_items_errors_for_unknown_source_with_stac() {
 // ============================================================
 
 #[tokio::test]
-async fn tools_list_includes_all_eleven_tools_with_input_schemas() {
+async fn tools_list_includes_all_eighteen_tools_with_input_schemas() {
     let server = server_for(common::minimal_shared_state());
     let session = initialize_session(&server).await;
 
@@ -639,12 +639,20 @@ async fn tools_list_includes_all_eleven_tools_with_input_schemas() {
         "tileserver_query_features_at_point",
         "tileserver_query_features_cql2",
         "tileserver_search_stac_items",
+        "tileserver_get_tile_geojson",
+        "tileserver_get_source_schema",
+        "tileserver_inspect_tile",
+        "tileserver_get_composite_tilejson",
+        "tileserver_list_fonts",
+        "tileserver_get_wmts_capabilities",
+        "tileserver_get_queryables",
     ] {
         assert!(
             names.contains(&expected),
             "missing {expected}: got {names:?}"
         );
     }
+    assert_eq!(names.len(), 18, "the tool list changed: {names:?}");
 
     for tool in tools {
         let name = tool["name"].as_str().unwrap_or("(unnamed)");
@@ -653,4 +661,92 @@ async fn tools_list_includes_all_eleven_tools_with_input_schemas() {
             "tool {name} missing inputSchema: {tool}"
         );
     }
+}
+
+// ============================================================
+// read-only tools, through the MCP transport
+// ============================================================
+
+#[tokio::test]
+async fn list_fonts_is_empty_when_the_server_has_no_fonts_directory() {
+    let server = server_for(common::minimal_shared_state());
+    let session = initialize_session(&server).await;
+
+    let body = call_tool(&server, &session, "tileserver_list_fonts", json!({})).await;
+
+    assert!(!is_error(&body), "{body}");
+    let fonts: Value = serde_json::from_str(first_text(&body)).expect("JSON text");
+    assert_eq!(fonts["fonts"], json!([]));
+}
+
+#[tokio::test]
+async fn read_tools_report_an_unknown_source_or_style() {
+    let server = server_for(common::minimal_shared_state());
+    let session = initialize_session(&server).await;
+
+    for (tool, arguments) in [
+        (
+            "tileserver_get_tile_geojson",
+            json!({ "source_id": "no-such-source", "z": 0, "x": 0, "y": 0 }),
+        ),
+        (
+            "tileserver_get_source_schema",
+            json!({ "source_id": "no-such-source" }),
+        ),
+        (
+            "tileserver_inspect_tile",
+            json!({ "source_id": "no-such-source", "z": 0, "x": 0, "y": 0 }),
+        ),
+        (
+            "tileserver_get_composite_tilejson",
+            json!({ "source_ids": ["no-such-source", "other"] }),
+        ),
+        (
+            "tileserver_get_wmts_capabilities",
+            json!({ "style_id": "no-such-source" }),
+        ),
+    ] {
+        let body = call_tool(&server, &session, tool, arguments).await;
+        assert!(is_error(&body), "{tool} must report an error: {body}");
+        assert!(
+            first_text(&body).contains("no-such-source"),
+            "{tool} must name the id: {body}"
+        );
+    }
+}
+
+#[cfg(not(feature = "postgres"))]
+#[tokio::test]
+async fn get_queryables_errors_without_postgres_feature() {
+    let server = server_for(common::minimal_shared_state());
+    let session = initialize_session(&server).await;
+
+    let body = call_tool(
+        &server,
+        &session,
+        "tileserver_get_queryables",
+        json!({ "source_id": "anything" }),
+    )
+    .await;
+
+    assert!(is_error(&body), "{body}");
+    assert!(first_text(&body).contains("postgres"), "{body}");
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn get_queryables_errors_for_unknown_source_with_postgres() {
+    let server = server_for(common::minimal_shared_state());
+    let session = initialize_session(&server).await;
+
+    let body = call_tool(
+        &server,
+        &session,
+        "tileserver_get_queryables",
+        json!({ "source_id": "no-such-source" }),
+    )
+    .await;
+
+    assert!(is_error(&body), "{body}");
+    assert!(first_text(&body).contains("not found"), "{body}");
 }

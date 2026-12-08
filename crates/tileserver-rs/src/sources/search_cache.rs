@@ -355,27 +355,16 @@ impl SearchCache {
         }
     }
 
-    /// Number of cached searches. Test helper.
-    #[must_use]
-    pub fn len(&self) -> usize {
+    /// Number of cached searches.
+    #[cfg(test)]
+    fn len(&self) -> usize {
         usize::try_from(self.searches.entry_count()).unwrap_or(usize::MAX)
     }
 
-    /// Whether the cache holds no searches. Test helper.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// Remove every entry, so tests do not observe each other. Test helper.
-    pub fn clear(&self) {
-        self.searches.invalidate_all();
-        self.cells.invalidate_all();
-    }
-
-    /// Let moka finish outstanding bookkeeping (eviction, insertion). Test
-    /// helper: `entry_count` is an estimate until pending tasks run.
-    pub async fn settle(&self) {
+    /// Let moka finish outstanding bookkeeping (eviction, insertion):
+    /// `entry_count` is an estimate until pending tasks run.
+    #[cfg(test)]
+    async fn settle(&self) {
         self.searches.run_pending_tasks().await;
         self.cells.run_pending_tasks().await;
     }
