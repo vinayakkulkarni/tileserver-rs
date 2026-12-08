@@ -307,14 +307,14 @@ export function useMarketingPage() {
       icon: Plug,
       title: 'MCP Server',
       description:
-        'First Rust tile server with built-in Model Context Protocol on rmcp 2.0. Wire your deployment into Claude Desktop, Cursor, or claude.ai: 11 tools + 4 prompts spanning introspection, rendering, CQL2 feature queries, and STAC search. OAuth 2.0 DCR for claude.ai Custom Connectors; strict CORS origin allow-listing.',
+        'First Rust tile server with built-in Model Context Protocol on rmcp 3. Wire your deployment into Claude Desktop, Cursor, or claude.ai: 11 tools + 4 prompts spanning introspection, rendering, CQL2 feature queries, and STAC search. OAuth 2.0 DCR for claude.ai Custom Connectors; strict CORS origin allow-listing.',
       category: 'Intelligence',
     },
     {
       icon: MessageSquare,
       title: 'Agentic Map Tools',
       description:
-        'The built-in AI drives the map itself: fly_to, fit_bounds, layer styling, spatial queries, and 10+ more tools callable in natural language.',
+        'The built-in AI drives the map itself: 10 tools callable in natural language, from fly_to and fit_bounds to layer styling, feature queries and style generation.',
       category: 'Intelligence',
     },
   ];
