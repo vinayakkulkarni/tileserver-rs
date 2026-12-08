@@ -11,14 +11,15 @@ const analytics = {
   analyticsHosts: 'tileserver.app',
 };
 
-// Cloudflare Pages sent these three headers with every file. Workers static
-// assets send none of them, so the route rule below keeps them.
+// Workers static assets send no security or CORS headers. The route rule
+// below sets these three on every response.
 const assetHeaders = {
   'x-content-type-options': 'nosniff',
   'referrer-policy': 'strict-origin-when-cross-origin',
   'access-control-allow-origin': '*',
 };
-// Pages cached public/ files for four hours. Workers revalidate each request.
+// Workers static assets revalidate on each request by default. This gives
+// the files in public/ a four-hour cache.
 const publicFileCache = {
   'cache-control': 'public, max-age=14400, must-revalidate',
 };
