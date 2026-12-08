@@ -834,14 +834,15 @@ impl std::fmt::Display for FootprintId {
     }
 }
 
-/// Quantize one coordinate. Non-finite values collapse to `0` rather than
-/// panicking on the `as i64` cast; a malformed bbox should not take the
-/// startup path down, it should just not group with anything sensible.
+/// Quantize one coordinate. A non-finite value gives `0`. A finite value is
+/// clamped to +/-360 degrees first, so the quotient is always in the range of
+/// `i64`. A malformed bbox must not stop the startup path; it only gives a
+/// footprint that matches no real one.
 fn quantize_deg(v: f64) -> i64 {
     if !v.is_finite() {
         return 0;
     }
-    (v / BBOX_QUANTUM_DEG).round() as i64
+    (v.clamp(-360.0, 360.0) / BBOX_QUANTUM_DEG).round() as i64
 }
 
 /// The footprint a given asset belongs to, preferring the provider's grid id.
@@ -1229,7 +1230,7 @@ async fn search_pages(
     let mut fetched = 0usize;
     // Guards against a `next` link that points back at a request already made
     // (some APIs echo an unchanged link). Any real cursor changes the payload.
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     loop {
         // Hard stop, so a malformed catalogue cannot spin forever even when
@@ -1259,37 +1260,12 @@ async fn search_pages(
             remaining.min(STAC_REQUEST_TIMEOUT)
         };
 
-        let request = match &next {
-            None => client.post(&search_url).json(&initial_body),
-            Some(NextPage::Body { href, body, merge }) => {
-                let payload = if *merge {
-                    merge_bodies(&initial_body, body)
-                } else {
-                    body.clone()
-                };
-                // Post where the link says to; fall back to the catalog's
-                // `/search` when it carries no href.
-                client
-                    .post(href.as_deref().unwrap_or(search_url.as_str()))
-                    .json(&payload)
-            }
-            Some(NextPage::Href { href, method }) => {
-                if *method == reqwest::Method::POST {
-                    // A POST `next` link with an href but no body still needs a
-                    // body: resend the search that produced it.
-                    client
-                        .request(method.clone(), href.as_str())
-                        .json(&initial_body)
-                } else {
-                    client.request(method.clone(), href.as_str())
-                }
-            }
-        }
-        .header(
-            reqwest::header::ACCEPT,
-            "application/geo+json, application/json",
-        )
-        .timeout(request_timeout);
+        let request = page_request(client, &search_url, &initial_body, next.as_ref())
+            .header(
+                reqwest::header::ACCEPT,
+                "application/geo+json, application/json",
+            )
+            .timeout(request_timeout);
 
         let response = match send_with_retry(request, started + budget).await {
             Ok(response) => response,
@@ -1327,11 +1303,20 @@ async fn search_pages(
             break;
         }
 
-        let body: serde_json::Value = response.json().await.map_err(|e| {
-            TileServerError::StacError(format!("failed to parse stac response: {e}"))
-        })?;
-
-        let page_assets = extract_assets_from_item_collection(&body, asset_role)?;
+        let (body, page_assets) = match read_page(response, asset_role).await {
+            Ok(page) => page,
+            // Same rule again: a first page that is not an item collection is
+            // fatal, a later one keeps what the search already has.
+            Err(e) if pages > 0 => {
+                tracing::warn!(
+                    error = %e,
+                    pages,
+                    "stac pagination got a page it cannot read; using partial result set"
+                );
+                break;
+            }
+            Err(e) => return Err(e),
+        };
         // Compare the RAW feature count to the page size. Counting assets after
         // the role filter makes a full page look short whenever some items lack
         // the requested `asset_role`, which would stop paging early.
@@ -1367,16 +1352,56 @@ async fn search_pages(
         };
         // Refuse to repeat a request already sent: a `next` link that loops
         // back to the same href or body would otherwise never terminate.
-        let signature = upcoming.signature();
-        if seen.contains(&signature) {
+        if !seen.insert(upcoming.signature()) {
             tracing::debug!(pages, "stac pagination repeated a request; stopping");
             break;
         }
-        seen.push(signature);
         next = Some(upcoming);
     }
 
     Ok(SearchOutcome { assets, complete })
+}
+
+/// Build the request for one page: the first search when `next` is `None`,
+/// else the request that the previous page's `next` link describes.
+fn page_request(
+    client: &reqwest::Client,
+    search_url: &str,
+    initial_body: &serde_json::Value,
+    next: Option<&NextPage>,
+) -> reqwest::RequestBuilder {
+    match next {
+        None => client.post(search_url).json(initial_body),
+        // Post where the link says to; fall back to the catalog's `/search`
+        // when it carries no href.
+        Some(NextPage::Body { href, body, merge }) => {
+            let request = client.post(href.as_deref().unwrap_or(search_url));
+            if *merge {
+                request.json(&merge_bodies(initial_body, body))
+            } else {
+                request.json(body)
+            }
+        }
+        // A POST `next` link with an href but no body still needs a body:
+        // resend the search that produced it.
+        Some(NextPage::Href { href, method }) if *method == reqwest::Method::POST => {
+            client.post(href.as_str()).json(initial_body)
+        }
+        Some(NextPage::Href { href, method }) => client.request(method.clone(), href.as_str()),
+    }
+}
+
+/// Read one search response: the JSON body and the assets of its items.
+async fn read_page(
+    response: reqwest::Response,
+    asset_role: &str,
+) -> Result<(serde_json::Value, Vec<StacAsset>)> {
+    let body: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|e| TileServerError::StacError(format!("failed to parse stac response: {e}")))?;
+    let assets = extract_assets_from_item_collection(&body, asset_role)?;
+    Ok((body, assets))
 }
 
 /// Upper bound on pages followed per tile, so a misbehaving catalogue cannot
@@ -1412,9 +1437,8 @@ impl NextPage {
         match self {
             Self::Body { href, body, merge } => {
                 format!(
-                    "body:{merge}:{}:{}",
-                    href.as_deref().unwrap_or_default(),
-                    serde_json::to_string(body).unwrap_or_default()
+                    "body:{merge}:{}:{body}",
+                    href.as_deref().unwrap_or_default()
                 )
             }
             Self::Href { href, method } => format!("href:{method}:{href}"),
@@ -1502,9 +1526,13 @@ pub const ALLOW_LOCAL_HREFS_OPTION: &str = "allow_local_hrefs";
 /// make the server open its own files or GDAL virtual filesystems.
 #[must_use]
 pub fn asset_href_allowed(template: &SourceConfig, href: &str) -> bool {
+    let has_scheme = |s: &str, scheme: &str| {
+        s.get(..scheme.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+    };
     let is_http = |s: &str| {
-        let lower = s.trim_start().to_ascii_lowercase();
-        lower.starts_with("https://") || lower.starts_with("http://")
+        let s = s.trim_start();
+        has_scheme(s, "https://") || has_scheme(s, "http://")
     };
     if is_http(href) {
         return true;
@@ -3348,6 +3376,28 @@ mod mock_api_tests {
                     }
                 }),
             );
+        // Page one is valid and names a next page. Page two answers 200 with
+        // JSON that is not an item collection.
+        let odd2 = requests.clone();
+        let odd2_links = next_link(&format!("{base}/odd2/search"));
+        let app = app.route(
+            "/odd2/search",
+            post(move |body: Json<serde_json::Value>| {
+                let (r, links) = (odd2.clone(), odd2_links.clone());
+                async move {
+                    r.lock().unwrap().push(body.0.clone());
+                    if body.0.get("next").is_some() {
+                        Json(serde_json::json!({ "hello": 1 }))
+                    } else {
+                        Json(serde_json::json!({
+                            "type": "FeatureCollection",
+                            "features": [item("a", 1.0), item("b", 2.0)],
+                            "links": links
+                        }))
+                    }
+                }
+            }),
+        );
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (base, requests)
     }
@@ -4463,6 +4513,106 @@ mod mock_api_tests {
         }
     }
 
+    /// Method, URL and JSON body of the request that `page_request` builds.
+    fn built(next: Option<&NextPage>) -> (reqwest::Method, String, Option<serde_json::Value>) {
+        let client = reqwest::Client::new();
+        let initial = serde_json::json!({ "collections": ["c"], "limit": 2 });
+        let request = page_request(&client, "https://stac.example.org/search", &initial, next)
+            .build()
+            .unwrap();
+        let body = request
+            .body()
+            .and_then(reqwest::Body::as_bytes)
+            .map(|bytes| serde_json::from_slice(bytes).unwrap());
+        (request.method().clone(), request.url().to_string(), body)
+    }
+
+    #[test]
+    fn page_request_posts_the_initial_search_first() {
+        let (method, url, body) = built(None);
+        assert_eq!(method, reqwest::Method::POST);
+        assert_eq!(url, "https://stac.example.org/search");
+        assert_eq!(
+            body,
+            Some(serde_json::json!({ "collections": ["c"], "limit": 2 }))
+        );
+    }
+
+    #[test]
+    fn page_request_posts_a_body_link_to_its_href_without_the_initial_search() {
+        let next = NextPage::Body {
+            href: Some("https://stac.example.org/other".to_string()),
+            body: serde_json::json!({ "next": "p2" }),
+            merge: false,
+        };
+        let (method, url, body) = built(Some(&next));
+        assert_eq!(method, reqwest::Method::POST);
+        assert_eq!(url, "https://stac.example.org/other");
+        assert_eq!(body, Some(serde_json::json!({ "next": "p2" })));
+    }
+
+    #[test]
+    fn page_request_merges_a_merge_link_onto_the_initial_search() {
+        let next = NextPage::Body {
+            href: None,
+            body: serde_json::json!({ "next": "p2", "limit": 5 }),
+            merge: true,
+        };
+        let (method, url, body) = built(Some(&next));
+        assert_eq!(method, reqwest::Method::POST);
+        assert_eq!(
+            url, "https://stac.example.org/search",
+            "a link with no href goes to the search URL"
+        );
+        assert_eq!(
+            body,
+            Some(serde_json::json!({ "collections": ["c"], "limit": 5, "next": "p2" }))
+        );
+    }
+
+    #[test]
+    fn page_request_resends_the_search_for_a_post_href_link() {
+        let next = NextPage::Href {
+            href: "https://stac.example.org/search?token=t2".to_string(),
+            method: reqwest::Method::POST,
+        };
+        let (method, url, body) = built(Some(&next));
+        assert_eq!(method, reqwest::Method::POST);
+        assert_eq!(url, "https://stac.example.org/search?token=t2");
+        assert_eq!(
+            body,
+            Some(serde_json::json!({ "collections": ["c"], "limit": 2 }))
+        );
+    }
+
+    #[test]
+    fn page_request_follows_a_get_href_link_with_no_body() {
+        let next = NextPage::Href {
+            href: "https://stac.example.org/search?token=t2".to_string(),
+            method: reqwest::Method::GET,
+        };
+        let (method, url, body) = built(Some(&next));
+        assert_eq!(method, reqwest::Method::GET);
+        assert_eq!(url, "https://stac.example.org/search?token=t2");
+        assert_eq!(body, None);
+    }
+
+    #[test]
+    fn next_page_signature_is_the_same_only_for_the_same_request() {
+        let body = |cursor: &str, merge: bool| NextPage::Body {
+            href: None,
+            body: serde_json::json!({ "next": cursor }),
+            merge,
+        };
+        assert_eq!(body("p2", false).signature(), body("p2", false).signature());
+        assert_ne!(body("p2", false).signature(), body("p3", false).signature());
+        assert_ne!(body("p2", false).signature(), body("p2", true).signature());
+        assert_eq!(
+            body("p2", false).signature(),
+            r#"body:false::{"next":"p2"}"#
+        );
+    }
+
     #[test]
     fn next_page_request_is_none_without_a_next_link() {
         let body = serde_json::json!({
@@ -4712,6 +4862,52 @@ max_total_items = 200
         assert_eq!(assets.len(), 2, "page one survives a later failure");
         // Page one, then page two 3 times: a 500 is sent again twice.
         assert_eq!(requests.lock().unwrap().len(), 4);
+    }
+
+    /// A later page that is not an item collection must not discard the pages
+    /// before it. The result is not complete, so it is not treated as the
+    /// whole answer for the bbox.
+    #[tokio::test]
+    async fn pagination_keeps_partial_result_when_a_later_page_is_not_an_item_collection() {
+        let (base, requests) = mock_api().await;
+        let api = format!("{base}/odd2");
+
+        let scope = SearchScope::new(&api, "sentinel", "visual", 2, 64);
+        let outcome = search_pages(&scope, [0.0; 4], STAC_SEARCH_BUDGET)
+            .await
+            .unwrap();
+
+        let ids: Vec<&str> = outcome.assets.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["a", "b"]);
+        assert!(!outcome.complete);
+        assert_eq!(requests.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn quantize_deg_clamps_a_coordinate_outside_the_globe() {
+        // 0.001 degree per step: 12.3456 -> 12346 steps.
+        assert_eq!(quantize_deg(12.3456), 12_346);
+        assert_eq!(quantize_deg(-122.5), -122_500);
+        assert_eq!(quantize_deg(1e300), 360_000);
+        assert_eq!(quantize_deg(-1e300), -360_000);
+        assert_eq!(quantize_deg(f64::NAN), 0);
+        assert_eq!(quantize_deg(f64::INFINITY), 0);
+    }
+
+    #[test]
+    fn asset_href_allowed_accepts_http_schemes_in_any_case() {
+        let strict = config_strict("https://stac.example.org", true);
+        assert!(asset_href_allowed(&strict, "https://a.example/x.tif"));
+        assert!(asset_href_allowed(&strict, "  HTTP://a.example/x.tif"));
+        assert!(asset_href_allowed(&strict, "HtTpS://a.example/x.tif"));
+        assert!(!asset_href_allowed(
+            &strict,
+            "/vsicurl/https://a.example/x.tif"
+        ));
+        assert!(!asset_href_allowed(&strict, "s3://bucket/x.tif"));
+        assert!(!asset_href_allowed(&strict, "http"));
+        // The byte offset 7 is inside `é`: not a prefix, and not a panic.
+        assert!(!asset_href_allowed(&strict, "http:/é/x"));
     }
 
     #[tokio::test]

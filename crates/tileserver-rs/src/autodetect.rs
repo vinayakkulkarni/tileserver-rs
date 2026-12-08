@@ -160,7 +160,7 @@ fn auto_source_config(id: String, source_type: SourceType, path: &Path) -> Sourc
         dynamic: false,
         max_items: 100,
         max_total_items: None,
-        mosaic_max_assets: 8,
+        mosaic_max_assets: 0,
         search_bbox_pad: 0.0,
         mosaic_seam_fill: false,
         stac_bbox: None,

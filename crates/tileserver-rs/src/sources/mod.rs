@@ -20,7 +20,7 @@ pub mod pmtiles;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 #[cfg(feature = "stac")]
-pub mod search_cache;
+pub(crate) mod search_cache;
 #[cfg(feature = "stac")]
 pub mod stac;
 pub mod tar;

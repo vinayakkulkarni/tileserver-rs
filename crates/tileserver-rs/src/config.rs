@@ -2026,6 +2026,12 @@ impl Config {
                     source.id
                 );
             }
+            if source.max_total_items == Some(0) {
+                anyhow::bail!(
+                    "source `{}`: `max_total_items` must be at least 1 (omit it to use `max_items`)",
+                    source.id
+                );
+            }
         }
         #[cfg(feature = "cel")]
         self.validate_filters()?;
@@ -2311,6 +2317,23 @@ mosaic_max_assets = 4
             );
         }
         pmtiles_source_with("search_bbox_pad = 1.0")
+            .validate()
+            .unwrap();
+    }
+
+    /// `max_total_items = 0` would keep no item of any search, so the source
+    /// would serve only empty tiles.
+    #[test]
+    fn max_total_items_of_zero_is_rejected() {
+        let err = pmtiles_source_with("max_total_items = 0")
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("source `p`: `max_total_items` must be at least 1"),
+            "{err}"
+        );
+        pmtiles_source_with("max_total_items = 1")
             .validate()
             .unwrap();
     }
