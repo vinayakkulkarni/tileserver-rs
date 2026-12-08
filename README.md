@@ -79,6 +79,7 @@ Numbers are from the October 2026 quiet-host benchmarks, including the rows wher
 - [Installation](#installation)
   - [Using Docker](#using-docker)
   - [Building from Source](#building-from-source)
+- [MCP Server](#mcp-server)
 - [Configuration](#configuration)
 - [API Endpoints](#api-endpoints)
 - [Deploy](#deploy)
@@ -246,6 +247,27 @@ pnpm run build:client
 ```
 
 > **Note:** The `--recursive` flag fetches the MapLibre Native submodule (~200MB) required for native raster rendering. If the clone times out, use `git submodule update --init --depth 1` for a shallow clone. See [CONTRIBUTING.md](./CONTRIBUTING.md) for detailed setup instructions.
+
+## MCP Server
+
+tileserver-rs has an [MCP](https://modelcontextprotocol.io) server with 18 read-only tools. An AI agent can list sources and styles, read a tile as GeoJSON, inspect a tile, render a static map, query PostGIS features with a CQL2 filter and search STAC imagery.
+
+The MCP server is an opt-in Cargo feature. The release binaries and Docker images do not include it.
+
+```bash
+cargo install --git https://github.com/vinayakkulkarni/tileserver-rs --features mcp
+
+# stdio transport, for Claude Desktop, Cursor and Claude Code
+tileserver-rs mcp-stdio --config config.toml
+```
+
+For the Streamable HTTP transport at `/mcp`, authentication and OAuth, see the [MCP guide](https://docs.tileserver.app/guides/mcp).
+
+### Try it on Glama
+
+[![tileserver-rs MCP server – quality and maintenance score on Glama](https://glama.ai/mcp/servers/vinayakkulkarni/tileserver-rs/badges/score.svg)](https://glama.ai/mcp/servers/vinayakkulkarni/tileserver-rs)
+
+The [Glama listing](https://glama.ai/mcp/servers/vinayakkulkarni/tileserver-rs) shows each tool with its schema and a quality score. You can also test the server online with the [MCP Inspector](https://glama.ai/mcp/inspector) before you install it. The Glama build has a small sample tile source and no map renderer, so `tileserver_render_static_map` returns an error there.
 
 ## Configuration
 
