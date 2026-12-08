@@ -1,6 +1,6 @@
 <script setup lang="ts">
   import { Bot, User } from '@lucide/vue';
-  import { chatMarkdownPlugins } from '~/lib/chat-markdown';
+  import { chatMarkdownPlugins, chatStreamEffects } from '~/lib/chat-markdown';
   import type { ReadonlyUIMessage } from '~/types/llm';
   import {
     getTextContent,
@@ -55,7 +55,7 @@
               :value="textContent"
               :plugins="chatMarkdownPlugins"
               :streaming="isStreaming"
-              :caret="isStreaming"
+              :effects="chatStreamEffects"
               class="text-sm/relaxed"
             />
             <template #fallback>

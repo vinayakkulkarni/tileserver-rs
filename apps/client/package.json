@@ -40,6 +40,7 @@
     "@vueuse/nuxt": "catalog:default",
     "class-variance-authority": "catalog:default",
     "clsx": "catalog:default",
+    "comark": "catalog:client",
     "destr": "catalog:client",
     "maplibre-gl": "catalog:default",
     "maplibre-gl-inspect": "catalog:client",

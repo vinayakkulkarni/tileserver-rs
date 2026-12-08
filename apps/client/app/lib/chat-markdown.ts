@@ -7,6 +7,7 @@
  * tags below are removed from the tree entirely.
  */
 import security from '@comark/vue/plugins/security';
+import { caret } from 'comark/effects';
 
 const blockedTags = [
   'script',
@@ -23,3 +24,9 @@ const blockedTags = [
 ];
 
 export const chatMarkdownPlugins = [security({ blockedTags })];
+
+/**
+ * Render effects for a reply: a caret after the last text while the reply
+ * streams. One array, so the renderer sees the same effects on each render.
+ */
+export const chatStreamEffects = [caret()];
