@@ -2214,4 +2214,48 @@ mod tests {
         let bytes = read_range_into_buf(&mut cursor, 4).await.unwrap();
         assert_eq!(bytes.as_ref(), b"3456");
     }
+    // ── SSH algorithm set of the russh build ──────────────────────────
+
+    /// russh 0.66 put most algorithms behind crate features. We build it
+    /// with `default-features = false`, so a missing feature removes an
+    /// algorithm with no compile error. A server that allows only AES-GCM,
+    /// or that has only an ECDSA host key, must still connect.
+    #[test]
+    fn ssh_build_offers_the_common_algorithms() {
+        let preferred = russh::Preferred::DEFAULT;
+        let ciphers: Vec<&str> = preferred.cipher.iter().map(AsRef::as_ref).collect();
+        let kex: Vec<&str> = preferred.kex.iter().map(AsRef::as_ref).collect();
+        let keys: Vec<String> = preferred.key.iter().map(ToString::to_string).collect();
+
+        for name in [
+            "chacha20-poly1305@openssh.com",
+            "aes256-gcm@openssh.com",
+            "aes256-ctr",
+            "aes128-ctr",
+        ] {
+            assert!(
+                ciphers.contains(&name),
+                "cipher {name} missing: {ciphers:?}"
+            );
+        }
+        for name in [
+            "curve25519-sha256",
+            "mlkem768x25519-sha256",
+            "diffie-hellman-group14-sha256",
+            "diffie-hellman-group16-sha512",
+        ] {
+            assert!(kex.contains(&name), "key exchange {name} missing: {kex:?}");
+        }
+        for name in [
+            "ssh-ed25519",
+            "ecdsa-sha2-nistp256",
+            "ecdsa-sha2-nistp384",
+            "ecdsa-sha2-nistp521",
+        ] {
+            assert!(
+                keys.iter().any(|k| k == name),
+                "host key {name} missing: {keys:?}"
+            );
+        }
+    }
 }
