@@ -1793,6 +1793,7 @@ mod tests {
         for geojson in [
             r#"{"type":"Point","coordinates":[1]}"#,
             r#"{"type":"Point","coordinates":["a","b"]}"#,
+            r#"{"type":"Point","coordinates":[1,"b"]}"#,
             r#"{"type":"Point"}"#,
             r#"{"type":"LineString","coordinates":[[0,0]]}"#,
             r#"{"type":"Polygon","coordinates":[[[0,0],[1,1]]]}"#,
