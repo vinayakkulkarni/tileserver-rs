@@ -62,6 +62,45 @@ pub struct StacAsset {
     pub grid_code: Option<String>,
 }
 
+/// The settings of a STAC source that decide what its tiles show.
+///
+/// The catalogue URL and the source `options` are not part of it: they can
+/// hold credentials.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct StacSettings {
+    /// Collection id that every search is limited to.
+    pub collection: String,
+    /// Asset role picked from each item.
+    pub asset_role: String,
+    /// `true` when each tile searches the catalogue for its own bbox.
+    pub dynamic: bool,
+    /// The instant every search is limited to, when the source is pinned.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub datetime: Option<String>,
+    /// Page size of one search request.
+    pub max_items: usize,
+    /// Upper bound on items across all pages of one search.
+    pub max_total_items: usize,
+    /// Cap on assets rendered per tile (`0` = no cap).
+    pub mosaic_max_assets: usize,
+    /// Degrees added to each side of the tile bbox for the search.
+    pub search_bbox_pad: f64,
+    /// `true` when 1-pixel seams between assets are filled.
+    pub mosaic_seam_fill: bool,
+    /// How overlapping assets are combined.
+    pub pixel_selection: crate::config::PixelSelectionMethod,
+}
+
+/// The result of [`StacSource::search_live`].
+#[derive(Debug, Clone)]
+pub struct LiveSearch {
+    /// The assets that touch the bbox, in catalogue order.
+    pub assets: Vec<StacAsset>,
+    /// `true` when the catalogue has no more items for the bbox. `false`
+    /// when the item limit, the page limit or the time budget cut the search.
+    pub complete: bool,
+}
+
 /// A tile source backed by STAC API catalog discovery.
 ///
 /// Queries a STAC API for items in a collection, extracts COG asset URLs,
@@ -72,6 +111,7 @@ pub struct StacSource {
     metadata: TileMetadata,
     cog_source: Option<Arc<CogSource>>,
     discovered_assets: Vec<StacAsset>,
+    settings: StacSettings,
     /// Phase 2/3: dynamic per-tile discovery config (populated when
     /// `dynamic=true` in [`SourceConfig`]).
     dynamic: Option<DynamicConfig>,
@@ -220,11 +260,25 @@ impl StacSource {
             vector_layers: None,
         };
 
+        let settings = StacSettings {
+            collection: collection.to_string(),
+            asset_role: asset_role.clone(),
+            dynamic: config.dynamic,
+            datetime,
+            max_items,
+            max_total_items: config.max_total_items.unwrap_or(max_items),
+            mosaic_max_assets: config.mosaic_max_assets,
+            search_bbox_pad: config.search_bbox_pad,
+            mosaic_seam_fill: config.mosaic_seam_fill,
+            pixel_selection: config.pixel_selection,
+        };
+
         Ok(Self {
             id: config.id.clone(),
             metadata,
             cog_source,
             discovered_assets: assets,
+            settings,
             dynamic,
         })
     }
@@ -240,6 +294,57 @@ impl StacSource {
     pub fn id(&self) -> &str {
         &self.id
     }
+
+    /// The settings that decide what the tiles of this source show.
+    #[must_use]
+    pub fn settings(&self) -> &StacSettings {
+        &self.settings
+    }
+
+    /// Search the catalogue for the assets that touch `bbox`
+    /// (`[west, south, east, north]`), as a tile request does.
+    ///
+    /// The search uses the collection, asset role and item limits of the
+    /// source, and the same cache as the tile route, so a repeated search
+    /// sends no request. `datetime` replaces the instant of a pinned source
+    /// for this search. It goes to the catalogue as it is, so it must be a
+    /// valid STAC `datetime`; see
+    /// [`validate_datetime_filter`](crate::config::validate_datetime_filter).
+    ///
+    /// Returns `None` for a source that is not `dynamic`: it holds only the
+    /// assets found at startup, see [`StacSource::discovered_assets`].
+    ///
+    /// # Errors
+    ///
+    /// [`TileServerError::StacError`] when the catalogue cannot be reached or
+    /// its first page is not an item collection.
+    pub async fn search_live(
+        &self,
+        bbox: [f64; 4],
+        datetime: Option<&str>,
+    ) -> Result<Option<LiveSearch>> {
+        let Some(cfg) = self.dynamic.as_ref() else {
+            return Ok(None);
+        };
+        let scope = match datetime {
+            Some(datetime) => cfg.scope.clone().pinned_to(Some(datetime)),
+            None => cfg.scope.clone(),
+        };
+        let found = search_for_tile(search_cache::global(), &scope, bbox)
+            .await
+            .map_err(|e| TileServerError::StacError(e.to_string()))?;
+        Ok(Some(LiveSearch {
+            assets: found.assets_for(bbox).into_iter().cloned().collect(),
+            complete: found.outcome.complete,
+        }))
+    }
+}
+
+/// True when two `[west, south, east, north]` boxes share a point. Used for
+/// the assets found at startup, with the same rule as a live search.
+#[must_use]
+pub fn bbox_touches(asset: [f64; 4], query: [f64; 4]) -> bool {
+    bboxes_touch(asset, query)
 }
 
 #[async_trait]
@@ -4908,6 +5013,49 @@ max_total_items = 200
         assert!(!asset_href_allowed(&strict, "http"));
         // The byte offset 7 is inside `é`: not a prefix, and not a panic.
         assert!(!asset_href_allowed(&strict, "http:/é/x"));
+    }
+
+    #[tokio::test]
+    async fn search_live_is_none_for_a_source_that_is_not_dynamic() {
+        let (base, requests) = mock_api().await;
+        let source = StacSource::new(&config(&format!("{base}/two"), false))
+            .await
+            .unwrap();
+        let before = requests.lock().unwrap().len();
+
+        let found = source
+            .search_live([-122.4, 37.75, -122.2, 37.85], None)
+            .await
+            .unwrap();
+
+        assert!(found.is_none());
+        assert_eq!(requests.lock().unwrap().len(), before, "no search is sent");
+        assert!(!source.settings().dynamic);
+    }
+
+    #[tokio::test]
+    async fn search_live_uses_the_scope_of_the_source_and_the_given_datetime() {
+        let (base, requests) = mock_api().await;
+        let source = StacSource::new(&config(&format!("{base}/two"), true))
+            .await
+            .unwrap();
+        // 0.2 degree wide: wider than a grid cell, so the search is exact.
+        let bbox = [-122.4, 37.75, -122.2, 37.85];
+
+        let found = source
+            .search_live(bbox, Some("2024-01-01T00:00:00Z/.."))
+            .await
+            .unwrap()
+            .expect("the source is dynamic");
+
+        let ids: Vec<&str> = found.assets.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["a", "b"]);
+        assert!(found.complete, "2 items are fewer than max_items = 7");
+        let sent = requests.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(sent["bbox"], serde_json::json!(bbox));
+        assert_eq!(sent["collections"], serde_json::json!(["sentinel"]));
+        assert_eq!(sent["limit"], 7);
+        assert_eq!(sent["datetime"], "2024-01-01T00:00:00Z/..");
     }
 
     #[tokio::test]

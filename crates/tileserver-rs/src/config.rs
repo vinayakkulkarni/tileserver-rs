@@ -1003,6 +1003,36 @@ pub fn validate_datetime_instant(raw: &str) -> std::result::Result<String, Strin
     Ok(value.to_string())
 }
 
+/// Validate a STAC `datetime` search value and return it trimmed.
+///
+/// Unlike a source's `datetime`, a search can use an interval: `start/end`,
+/// where each side is an RFC 3339 instant or `..` for an open end.
+///
+/// # Errors
+///
+/// Returns a human-readable reason for an empty value, an interval with more
+/// than two parts or with two open ends, or a part that is not an RFC 3339
+/// instant.
+pub fn validate_datetime_filter(raw: &str) -> std::result::Result<String, String> {
+    let value = raw.trim();
+    let Some((start, end)) = value.split_once('/') else {
+        return validate_datetime_instant(value);
+    };
+    let instant_or_open = |part: &str| part == ".." || looks_like_rfc3339_instant(part);
+    if start == ".." && end == ".." {
+        return Err(
+            "`datetime` = \"../..\" has two open ends; give an instant on one side".to_string(),
+        );
+    }
+    if !instant_or_open(start) || !instant_or_open(end) {
+        return Err(format!(
+            "`datetime` = {value:?} is not a valid interval; expected \"start/end\" with RFC 3339 \
+             instants, e.g. \"2024-06-01T00:00:00Z/2024-06-30T23:59:59Z\", or \"..\" for an open end"
+        ));
+    }
+    Ok(value.to_string())
+}
+
 /// Shape check for `YYYY-MM-DDTHH:MM:SS[.fff](Z|±HH:MM)`.
 ///
 /// No calendar validation (month 13 passes) — that is the upstream's job. This
@@ -2319,6 +2349,41 @@ mosaic_max_assets = 4
         pmtiles_source_with("search_bbox_pad = 1.0")
             .validate()
             .unwrap();
+    }
+
+    #[test]
+    fn datetime_filter_accepts_an_instant_or_an_interval() {
+        assert_eq!(
+            validate_datetime_filter(" 2024-06-01T00:00:00Z "),
+            Ok("2024-06-01T00:00:00Z".to_string())
+        );
+        for interval in [
+            "2024-06-01T00:00:00Z/2024-06-30T23:59:59Z",
+            "2024-06-01T00:00:00Z/..",
+            "../2024-06-30T23:59:59+05:30",
+        ] {
+            assert_eq!(validate_datetime_filter(interval), Ok(interval.to_string()));
+        }
+    }
+
+    #[test]
+    fn datetime_filter_rejects_values_that_are_not_a_stac_datetime() {
+        for bad in [
+            "",
+            "2024",
+            "2024-06",
+            "../..",
+            "2024-06-01T00:00:00Z/",
+            "/2024-06-01T00:00:00Z",
+            "2024-06-01/2024-06-30",
+            "2024-06-01T00:00:00Z/2024-06-02T00:00:00Z/2024-06-03T00:00:00Z",
+            "last week",
+        ] {
+            assert!(
+                validate_datetime_filter(bad).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
     }
 
     /// `max_total_items = 0` would keep no item of any search, so the source

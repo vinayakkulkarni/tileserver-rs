@@ -160,13 +160,19 @@ pub struct QueryFeaturesCql2Args {
 pub struct SearchStacItemsArgs {
     /// STAC source id (must be a `type = "stac"` source).
     pub source_id: String,
-    /// Optional `[west, south, east, north]` bbox to filter assets.
+    /// Optional `[west, south, east, north]` bbox in WGS84 degrees. With a
+    /// bbox, a `dynamic` source searches its catalogue live. Without one, the
+    /// result is the list of items found at server start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bbox: Option<[f64; 4]>,
-    /// Optional RFC 3339 datetime range or instant to filter by capture time.
+    /// Optional capture time. For a live search: an RFC 3339 instant, or an
+    /// interval `start/end` with `..` for an open end, for example
+    /// `2024-06-01T00:00:00Z/2024-06-30T23:59:59Z`. It is sent to the
+    /// catalogue. For the startup list: a prefix of the item datetime, for
+    /// example `2024-06`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub datetime: Option<String>,
-    /// Maximum number of items to return (default 10).
+    /// Maximum number of items to return (default 10, maximum 1000).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<i64>,
 }
@@ -415,7 +421,7 @@ impl McpHandler {
 
     #[tool(
         name = "tileserver_get_tile_metadata",
-        description = "Return the raw TileMetadata (bounds, minzoom, maxzoom, format, vector_layers) for a source. Lower-level than tileserver_get_source_tilejson."
+        description = "Return the raw TileMetadata (bounds, minzoom, maxzoom, format, vector_layers) for a source. Lower-level than tileserver_get_source_tilejson. For a STAC source the result also has a `stac` object: collection, asset_role, dynamic, datetime, max_items, max_total_items, mosaic_max_assets, search_bbox_pad, mosaic_seam_fill and pixel_selection."
     )]
     async fn tileserver_get_tile_metadata(
         &self,
@@ -427,14 +433,7 @@ impl McpHandler {
                 crate::error::TileServerError::SourceNotFound(source_id),
             ));
         };
-        match ContentBlock::json(source.metadata()) {
-            Ok(c) => Ok(CallToolResult::success(vec![c])),
-            Err(e) => Ok(tile_error_to_call_result(
-                crate::error::TileServerError::Internal(anyhow::anyhow!(
-                    "failed to serialize TileMetadata: {e}"
-                )),
-            )),
-        }
+        Ok(json_result(&tile_metadata(source.as_ref()), "TileMetadata"))
     }
 
     #[tool(
@@ -574,7 +573,7 @@ impl McpHandler {
 
     #[tool(
         name = "tileserver_search_stac_items",
-        description = "Search items in a STAC-backed source. v1 returns the discovered_assets snapshot filtered client-side by optional bbox / datetime / limit. Requires the `stac` feature."
+        description = "Search the items of a STAC source. With a `bbox`, a `dynamic` source searches its catalogue live, with the same collection, asset role, item limits and cache as its tiles; `search` is then `live` and `complete` says if the catalogue has no more items for the bbox. Otherwise the result is the list of items found at server start (`search` is `startup`). Returns a GeoJSON FeatureCollection with id, bbox, datetime, cloud_cover, grid_code and href per item. Requires the `stac` feature."
     )]
     async fn tileserver_search_stac_items(
         &self,
@@ -590,7 +589,9 @@ impl McpHandler {
         }
         #[cfg(feature = "stac")]
         {
-            stac_search(&self.state, &args)
+            Ok(stac_search(&self.state, &args)
+                .await
+                .unwrap_or_else(|failure| *failure))
         }
     }
 }
@@ -777,79 +778,191 @@ fn feature_collection_result(
     }
 }
 
+/// The `TileMetadata` of `source` as JSON. A STAC source also gets a `stac`
+/// object with the settings that decide what its tiles show.
+fn tile_metadata(source: &dyn crate::sources::TileSource) -> serde_json::Value {
+    let mut metadata = serde_json::json!(source.metadata());
+    #[cfg(feature = "stac")]
+    if let Some(stac) = source
+        .as_any()
+        .downcast_ref::<crate::sources::stac::StacSource>()
+    {
+        metadata["stac"] = serde_json::json!(stac.settings());
+    }
+    metadata
+}
+
+/// `value` as JSON tool content. `what` names the payload in the error for a
+/// value that cannot be serialized.
+fn json_result<T: Serialize>(value: &T, what: &str) -> CallToolResult {
+    match ContentBlock::json(value) {
+        Ok(c) => CallToolResult::success(vec![c]),
+        Err(e) => tile_error_to_call_result(crate::error::TileServerError::Internal(
+            anyhow::anyhow!("failed to serialize {what}: {e}"),
+        )),
+    }
+}
+
+/// `tileserver_search_stac_items`. `Err` carries the tool-error result.
 #[cfg(feature = "stac")]
-fn stac_search(
+async fn stac_search(
     state: &Arc<AppState>,
     args: &SearchStacItemsArgs,
-) -> Result<CallToolResult, McpError> {
+) -> Result<CallToolResult, ToolFailure> {
     use crate::sources::stac::StacSource;
 
-    let Some(source) = state.sources.get(&args.source_id) else {
-        return Ok(tile_error_to_call_result(
+    let source = state.sources.get(&args.source_id).ok_or_else(|| {
+        fail(tile_error_to_call_result(
             crate::error::TileServerError::SourceNotFound(args.source_id.clone()),
-        ));
-    };
-
-    let Some(stac_source) = source.as_any().downcast_ref::<StacSource>() else {
-        return Ok(tool_error(format!(
-            "source '{}' is not a STAC source",
-            args.source_id
-        )));
-    };
-
-    let limit_usize = args
+        ))
+    })?;
+    let stac_source = source
+        .as_any()
+        .downcast_ref::<StacSource>()
+        .ok_or_else(|| {
+            fail(tool_error(format!(
+                "source '{}' is not a STAC source",
+                args.source_id
+            )))
+        })?;
+    if let Some(bbox) = args.bbox {
+        check_search_bbox(bbox)?;
+    }
+    let limit = args
         .limit
         .unwrap_or(STAC_SEARCH_DEFAULT_LIMIT)
         .clamp(1, 1000) as usize;
+    let datetime = args.datetime.as_deref().map(str::trim);
 
-    let bbox_filter = args.bbox;
-    let datetime_filter = args.datetime.as_deref();
+    let live = match args.bbox {
+        Some(bbox) => live_stac_items(stac_source, bbox, datetime).await?,
+        None => None,
+    };
+    let found = match live {
+        Some(found) => found,
+        None => startup_stac_items(stac_source, args.bbox, datetime)?,
+    };
+    Ok(json_result(
+        &found.feature_collection(limit),
+        "STAC FeatureCollection",
+    ))
+}
 
-    let filtered: Vec<_> = stac_source
+/// The items of one `tileserver_search_stac_items` call, before `limit`.
+#[cfg(feature = "stac")]
+struct StacItems {
+    assets: Vec<crate::sources::stac::StacAsset>,
+    /// `Some` for a live search: does the catalogue have no more items?
+    complete: Option<bool>,
+}
+
+#[cfg(feature = "stac")]
+impl StacItems {
+    fn feature_collection(&self, limit: usize) -> serde_json::Value {
+        let features: Vec<_> = self
+            .assets
+            .iter()
+            .take(limit)
+            .map(|asset| {
+                serde_json::json!({
+                    "type": "Feature",
+                    "id": asset.id,
+                    "bbox": asset.bbox,
+                    "properties": {
+                        "title": asset.title,
+                        "datetime": asset.datetime,
+                        "cloud_cover": asset.cloud_cover,
+                        "grid_code": asset.grid_code,
+                        "href": asset.href,
+                    },
+                    "geometry": null,
+                })
+            })
+            .collect();
+        let mut collection = serde_json::json!({
+            "type": "FeatureCollection",
+            "numberMatched": self.assets.len(),
+            "numberReturned": features.len(),
+            "features": features,
+            "search": if self.complete.is_some() { "live" } else { "startup" },
+        });
+        if let Some(complete) = self.complete {
+            collection["complete"] = complete.into();
+        }
+        collection
+    }
+}
+
+/// A `[west, south, east, north]` box inside the WGS84 range, with
+/// `south <= north`. `west > east` is valid: the box crosses the antimeridian.
+#[cfg(feature = "stac")]
+fn check_search_bbox(bbox: [f64; 4]) -> Result<(), ToolFailure> {
+    let [west, south, east, north] = bbox;
+    let lon_ok = |lon: f64| (-180.0..=180.0).contains(&lon);
+    let lat_ok = |lat: f64| (-90.0..=90.0).contains(&lat);
+    if lon_ok(west) && lon_ok(east) && lat_ok(south) && lat_ok(north) && south <= north {
+        return Ok(());
+    }
+    Err(fail(tool_error(format!(
+        "invalid bbox {bbox:?}; expected [west, south, east, north] in WGS84 degrees with south <= north"
+    ))))
+}
+
+/// Search the catalogue of a dynamic source for `bbox`. `None` for a source
+/// that is not dynamic: it has only its startup items.
+#[cfg(feature = "stac")]
+async fn live_stac_items(
+    source: &crate::sources::stac::StacSource,
+    bbox: [f64; 4],
+    datetime: Option<&str>,
+) -> Result<Option<StacItems>, ToolFailure> {
+    if !source.settings().dynamic {
+        return Ok(None);
+    }
+    let datetime = datetime
+        .map(crate::config::validate_datetime_filter)
+        .transpose()
+        .map_err(|reason| fail(tool_error(reason)))?;
+    let found = source
+        .search_live(bbox, datetime.as_deref())
+        .await
+        .map_err(|e| fail(tile_error_to_call_result(e)))?;
+    Ok(found.map(|found| StacItems {
+        assets: found.assets,
+        complete: Some(found.complete),
+    }))
+}
+
+/// The items found at server start, filtered by `bbox` and by a prefix of the
+/// item datetime.
+#[cfg(feature = "stac")]
+fn startup_stac_items(
+    source: &crate::sources::stac::StacSource,
+    bbox: Option<[f64; 4]>,
+    datetime: Option<&str>,
+) -> Result<StacItems, ToolFailure> {
+    if datetime.is_some_and(|prefix| prefix.contains('/')) {
+        return Err(fail(tool_error(
+            "a datetime interval needs a live search: a `dynamic` STAC source and a `bbox`",
+        )));
+    }
+    let assets = source
         .discovered_assets()
         .iter()
-        .filter(|asset| match bbox_filter {
-            None => true,
-            Some([min_lon, min_lat, max_lon, max_lat]) => {
-                let [a_min_lon, a_min_lat, a_max_lon, a_max_lat] = asset.bbox;
-                !(a_max_lon < min_lon
-                    || a_min_lon > max_lon
-                    || a_max_lat < min_lat
-                    || a_min_lat > max_lat)
-            }
+        .filter(|asset| {
+            bbox.is_none_or(|bbox| crate::sources::stac::bbox_touches(asset.bbox, bbox))
         })
-        .filter(|asset| match (datetime_filter, asset.datetime.as_deref()) {
+        .filter(|asset| match (datetime, asset.datetime.as_deref()) {
             (None, _) => true,
             (Some(_), None) => false,
-            (Some(filter), Some(asset_dt)) => asset_dt.starts_with(filter) || asset_dt == filter,
+            (Some(prefix), Some(asset_datetime)) => asset_datetime.starts_with(prefix),
         })
-        .take(limit_usize)
+        .cloned()
         .collect();
-
-    let fc = serde_json::json!({
-        "type": "FeatureCollection",
-        "features": filtered.iter().map(|asset| serde_json::json!({
-            "type": "Feature",
-            "id": asset.id,
-            "bbox": asset.bbox,
-            "properties": {
-                "title": asset.title,
-                "datetime": asset.datetime,
-                "cloud_cover": asset.cloud_cover,
-                "href": asset.href,
-            },
-            "geometry": null,
-        })).collect::<Vec<_>>(),
-        "numberReturned": filtered.len(),
-    });
-    match ContentBlock::json(&fc) {
-        Ok(c) => Ok(CallToolResult::success(vec![c])),
-        Err(e) => Ok(tile_error_to_call_result(
-            crate::error::TileServerError::Internal(anyhow::anyhow!(
-                "failed to serialize STAC FeatureCollection: {e}"
-            )),
-        )),
-    }
+    Ok(StacItems {
+        assets,
+        complete: None,
+    })
 }
 
 #[cfg(test)]
@@ -881,6 +994,379 @@ mod render_static_tests {
         let err = webp_image_result(&vec![0; MAX_RENDER_BYTES + 1]).unwrap_err();
         assert_eq!(err.is_error, Some(true));
         assert!(text(&err).contains("soft cap"));
+    }
+}
+
+/// `tileserver_search_stac_items` and the `stac` object of
+/// `tileserver_get_tile_metadata`, against a local mock STAC API.
+#[cfg(all(test, feature = "stac"))]
+mod stac_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    type Requests = Arc<Mutex<Vec<serde_json::Value>>>;
+
+    /// Item `a` covers lon -122.5..-122.3, item `b` covers -122.3..-122.1.
+    /// Both cover lat 37.7..37.9 and were captured on 2024-01-01.
+    fn item(id: &str, west: f64) -> serde_json::Value {
+        let cog = format!(
+            "{}/../../data/raster/test-rgb.cog.tif",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        serde_json::json!({
+            "type": "Feature", "stac_version": "1.0.0", "id": id,
+            "geometry": null, "bbox": [west, 37.7, west + 0.2, 37.9],
+            "properties": { "datetime": "2024-01-01T00:00:00Z", "grid:code": format!("MGRS-{id}") },
+            "links": [],
+            "assets": { "visual": { "href": cog, "roles": ["visual"] } }
+        })
+    }
+
+    /// A STAC API whose `/search` answers with items `a` and `b`, and records
+    /// each request body.
+    async fn mock_api() -> (String, Requests) {
+        use axum::{Json, Router, routing::post};
+        let requests: Requests = Arc::default();
+        let log = requests.clone();
+        let app = Router::new().route(
+            "/search",
+            post(move |Json(body): Json<serde_json::Value>| {
+                // The catalogue is "down" for every search of the year 1999.
+                let down = body["datetime"]
+                    .as_str()
+                    .is_some_and(|datetime| datetime.starts_with("1999"));
+                log.lock().unwrap().push(body);
+                async move {
+                    if down {
+                        return Err(axum::http::StatusCode::BAD_GATEWAY);
+                    }
+                    Ok(Json(serde_json::json!({
+                        "type": "FeatureCollection",
+                        "features": [item("a", -122.5), item("b", -122.3)]
+                    })))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (base, requests)
+    }
+
+    /// App state with the STAC source `s2` (and the vector-free PNG source
+    /// that `StacSource` is), `dynamic` as given.
+    async fn state(api: &str, dynamic: bool) -> Arc<AppState> {
+        let config: crate::config::SourceConfig = toml::from_str(&format!(
+            "id = \"s2\"\ntype = \"stac\"\npath = \"{api}\"\ncollection = \"sentinel\"\n\
+             max_items = 7\ndynamic = {dynamic}\n[options]\nallow_local_hrefs = \"true\"\n"
+        ))
+        .unwrap();
+        let mut sources = crate::sources::SourceManager::new();
+        sources.load_source(&config).await.unwrap();
+        Arc::new(AppState {
+            sources: Arc::new(sources),
+            styles: Arc::new(crate::styles::StyleManager::new()),
+            renderer: None,
+            base_url: "http://localhost:8080".into(),
+            render_base_url: "http://127.0.0.1:8080".into(),
+            ui_enabled: false,
+            fonts_dir: None,
+            files_dir: None,
+            upload_dir: None,
+        })
+    }
+
+    fn args(value: serde_json::Value) -> SearchStacItemsArgs {
+        serde_json::from_value(value).unwrap()
+    }
+
+    /// The tool result: `Ok` with the FeatureCollection, `Err` with the text
+    /// of a tool error.
+    async fn search(
+        state: &Arc<AppState>,
+        value: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let result = stac_search(state, &args(value))
+            .await
+            .unwrap_or_else(|failure| *failure);
+        let text = serde_json::to_value(&result).unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        if result.is_error == Some(true) {
+            Err(text)
+        } else {
+            Ok(serde_json::from_str(&text).unwrap())
+        }
+    }
+
+    fn ids(collection: &serde_json::Value) -> Vec<&str> {
+        collection["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|feature| feature["id"].as_str().unwrap())
+            .collect()
+    }
+
+    /// A box 0.1 degree wide, inside item `b` only.
+    const IN_B: [f64; 4] = [-122.25, 37.75, -122.15, 37.85];
+
+    #[tokio::test]
+    async fn dynamic_source_with_a_bbox_searches_the_catalogue() {
+        let (api, requests) = mock_api().await;
+        let state = state(&api, true).await;
+        let at_start = requests.lock().unwrap().len();
+
+        let found = search(
+            &state,
+            serde_json::json!({ "source_id": "s2", "bbox": IN_B }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(found["search"], "live");
+        assert_eq!(
+            found["complete"], true,
+            "2 items are fewer than max_items = 7"
+        );
+        assert_eq!(found["numberMatched"], 2);
+        assert_eq!(
+            ids(&found),
+            ["a", "b"],
+            "the catalogue decides what matches"
+        );
+        assert_eq!(found["features"][0]["properties"]["grid_code"], "MGRS-a");
+        assert_eq!(
+            found["features"][0]["properties"]["datetime"], "2024-01-01T00:00:00+00:00",
+            "the `stac` crate writes the UTC offset as +00:00"
+        );
+
+        let sent = requests.lock().unwrap()[at_start..].to_vec();
+        assert_eq!(sent.len(), 1, "one search request");
+        assert_eq!(sent[0]["bbox"], serde_json::json!(IN_B));
+        assert_eq!(sent[0]["collections"], serde_json::json!(["sentinel"]));
+        assert_eq!(sent[0]["limit"], 7);
+        assert!(sent[0].get("datetime").is_none());
+
+        // The same search again is answered from the search cache.
+        search(
+            &state,
+            serde_json::json!({ "source_id": "s2", "bbox": IN_B }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(requests.lock().unwrap().len(), at_start + 1);
+    }
+
+    #[tokio::test]
+    async fn live_search_sends_a_datetime_interval_to_the_catalogue() {
+        let (api, requests) = mock_api().await;
+        let state = state(&api, true).await;
+        let interval = "2024-06-01T00:00:00Z/2024-06-30T23:59:59Z";
+
+        let found = search(
+            &state,
+            serde_json::json!({ "source_id": "s2", "bbox": IN_B, "datetime": interval, "limit": 1 }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(found["numberMatched"], 2);
+        assert_eq!(found["numberReturned"], 1);
+        assert_eq!(ids(&found), ["a"]);
+        let sent = requests.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(sent["datetime"], interval);
+    }
+
+    #[tokio::test]
+    async fn live_search_refuses_a_datetime_that_is_not_a_stac_datetime() {
+        let (api, requests) = mock_api().await;
+        let state = state(&api, true).await;
+        let at_start = requests.lock().unwrap().len();
+
+        let err = search(
+            &state,
+            serde_json::json!({ "source_id": "s2", "bbox": IN_B, "datetime": "2024-06" }),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(err.contains("is not an RFC 3339 instant"), "{err}");
+        assert_eq!(
+            requests.lock().unwrap().len(),
+            at_start,
+            "no request is sent"
+        );
+    }
+
+    #[tokio::test]
+    async fn live_search_reports_a_catalogue_that_does_not_answer() {
+        let (api, _) = mock_api().await;
+        let state = state(&api, true).await;
+
+        let err = search(
+            &state,
+            serde_json::json!({
+                "source_id": "s2", "bbox": IN_B, "datetime": "1999-01-01T00:00:00Z"
+            }),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            err.contains("502"),
+            "the error names the HTTP status: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_source_that_is_not_stac_is_refused() {
+        let (api, _) = mock_api().await;
+        let stac = state(&api, false).await;
+        let pmtiles: crate::config::SourceConfig = toml::from_str(&format!(
+            "id = \"vector\"\ntype = \"pmtiles\"\npath = \"{}/../../data/tiles/protomaps-sample.pmtiles\"\n",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let mut sources = crate::sources::SourceManager::new();
+        sources.load_source(&pmtiles).await.unwrap();
+        let state = Arc::new(AppState {
+            sources: Arc::new(sources),
+            styles: stac.styles.clone(),
+            renderer: None,
+            base_url: stac.base_url.clone(),
+            render_base_url: stac.render_base_url.clone(),
+            ui_enabled: false,
+            fonts_dir: None,
+            files_dir: None,
+            upload_dir: None,
+        });
+
+        let err = search(&state, serde_json::json!({ "source_id": "vector" }))
+            .await
+            .unwrap_err();
+        assert_eq!(err, "source 'vector' is not a STAC source");
+
+        let metadata = tile_metadata(state.sources.get("vector").unwrap().as_ref());
+        assert!(
+            metadata.get("stac").is_none(),
+            "only a STAC source has `stac`"
+        );
+    }
+
+    #[tokio::test]
+    async fn bbox_outside_wgs84_is_refused() {
+        let (api, _) = mock_api().await;
+        let state = state(&api, true).await;
+        let err = search(
+            &state,
+            serde_json::json!({ "source_id": "s2", "bbox": [-200.0, 0.0, 10.0, 10.0] }),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("invalid bbox"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn dynamic_source_without_a_bbox_lists_the_startup_items() {
+        let (api, requests) = mock_api().await;
+        let state = state(&api, true).await;
+        let at_start = requests.lock().unwrap().len();
+
+        let found = search(&state, serde_json::json!({ "source_id": "s2" }))
+            .await
+            .unwrap();
+
+        assert_eq!(found["search"], "startup");
+        assert!(found.get("complete").is_none());
+        assert_eq!(ids(&found), ["a", "b"]);
+        assert_eq!(requests.lock().unwrap().len(), at_start);
+    }
+
+    #[tokio::test]
+    async fn static_source_filters_the_startup_items_by_bbox_and_datetime_prefix() {
+        let (api, requests) = mock_api().await;
+        let state = state(&api, false).await;
+        let at_start = requests.lock().unwrap().len();
+
+        let in_b = search(
+            &state,
+            serde_json::json!({ "source_id": "s2", "bbox": IN_B }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(in_b["search"], "startup");
+        assert_eq!(ids(&in_b), ["b"]);
+
+        let january = search(
+            &state,
+            serde_json::json!({ "source_id": "s2", "datetime": "2024-01" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ids(&january), ["a", "b"]);
+
+        let other_year = search(
+            &state,
+            serde_json::json!({ "source_id": "s2", "datetime": "2023" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(other_year["numberMatched"], 0);
+
+        let interval = search(
+            &state,
+            serde_json::json!({ "source_id": "s2", "datetime": "2024-01-01T00:00:00Z/.." }),
+        )
+        .await
+        .unwrap_err();
+        assert!(interval.contains("needs a live search"), "{interval}");
+        assert_eq!(
+            requests.lock().unwrap().len(),
+            at_start,
+            "no search is sent"
+        );
+    }
+
+    #[tokio::test]
+    async fn tile_metadata_of_a_stac_source_has_its_settings() {
+        let (api, _) = mock_api().await;
+        let state = state(&api, true).await;
+        let metadata = tile_metadata(state.sources.get("s2").unwrap().as_ref());
+
+        assert_eq!(metadata["id"], "s2");
+        assert_eq!(
+            metadata["stac"],
+            serde_json::json!({
+                "collection": "sentinel",
+                "asset_role": "visual",
+                "dynamic": true,
+                "max_items": 7,
+                "max_total_items": 7,
+                "mosaic_max_assets": 0,
+                "search_bbox_pad": 0.0,
+                "mosaic_seam_fill": false,
+                "pixel_selection": "first"
+            })
+        );
+        assert!(
+            !metadata.to_string().contains(&api),
+            "the catalogue URL is not in the result"
+        );
+    }
+
+    #[test]
+    fn search_bbox_must_be_inside_wgs84_with_south_below_north() {
+        assert!(check_search_bbox([-10.0, -5.0, 10.0, 5.0]).is_ok());
+        assert!(
+            check_search_bbox([170.0, -5.0, -170.0, 5.0]).is_ok(),
+            "west > east crosses the antimeridian"
+        );
+        assert!(check_search_bbox([-10.0, 5.0, 10.0, -5.0]).is_err());
+        assert!(check_search_bbox([-181.0, -5.0, 10.0, 5.0]).is_err());
+        assert!(check_search_bbox([-10.0, -5.0, 10.0, 91.0]).is_err());
+        assert!(check_search_bbox([f64::NAN, -5.0, 10.0, 5.0]).is_err());
     }
 }
 
