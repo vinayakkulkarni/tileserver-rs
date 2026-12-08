@@ -751,166 +751,122 @@ fn process_geojson_value(
             }
         }
         Some("Feature") => {
-            let props = value.get("properties");
-            let stroke_color = props
-                .and_then(|p| p.get("stroke"))
-                .and_then(Value::as_str)
-                .and_then(parse_hex_color)
-                .unwrap_or(Rgba([0, 0, 255, 255]));
-            let stroke_width = props
-                .and_then(|p| p.get("stroke-width"))
-                .and_then(Value::as_f64)
-                .unwrap_or(3.0) as f32;
-            let fill_color = props
-                .and_then(|p| p.get("fill"))
-                .and_then(Value::as_str)
-                .and_then(parse_hex_color);
-            let marker_color = props
-                .and_then(|p| p.get("marker-color"))
-                .and_then(Value::as_str)
-                .and_then(parse_hex_color)
-                .unwrap_or(Rgba([255, 0, 0, 255]));
-            let marker_size = props
-                .and_then(|p| p.get("marker-size"))
-                .map(parse_marker_size)
-                .unwrap_or(12.0);
-
             if let Some(geom) = value.get("geometry") {
-                process_geometry(
-                    geom,
-                    stroke_color,
-                    stroke_width,
-                    fill_color,
-                    marker_color,
-                    marker_size,
-                    paths,
-                    markers,
-                );
+                let style = GeomStyle::from_properties(value.get("properties"));
+                process_geometry(geom, style, paths, markers);
             }
         }
         Some(
             "Point" | "MultiPoint" | "LineString" | "MultiLineString" | "Polygon" | "MultiPolygon",
-        ) => {
-            process_geometry(
-                value,
-                Rgba([0, 0, 255, 255]),
-                3.0,
-                None,
-                Rgba([255, 0, 0, 255]),
-                12.0,
-                paths,
-                markers,
-            );
-        }
+        ) => process_geometry(value, GeomStyle::DEFAULT, paths, markers),
         _ => {}
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn process_geometry(
-    geom: &Value,
+/// The colours and sizes that one GeoJSON geometry draws with.
+#[derive(Clone, Copy)]
+struct GeomStyle {
     stroke_color: Rgba<u8>,
     stroke_width: f32,
     fill_color: Option<Rgba<u8>>,
     marker_color: Rgba<u8>,
     marker_size: f32,
+}
+
+impl GeomStyle {
+    /// The style of a bare geometry, and of a feature with no properties.
+    const DEFAULT: Self = Self {
+        stroke_color: Rgba([0, 0, 255, 255]),
+        stroke_width: 3.0,
+        fill_color: None,
+        marker_color: Rgba([255, 0, 0, 255]),
+        marker_size: 12.0,
+    };
+
+    /// Reads the simplestyle keys of `Feature.properties`. A key that is
+    /// absent or not valid keeps its value from [`GeomStyle::DEFAULT`].
+    fn from_properties(props: Option<&Value>) -> Self {
+        let prop = |key: &str| props.and_then(|p| p.get(key));
+        let color = |key: &str| prop(key).and_then(Value::as_str).and_then(parse_hex_color);
+        Self {
+            stroke_color: color("stroke").unwrap_or(Self::DEFAULT.stroke_color),
+            stroke_width: prop("stroke-width")
+                .and_then(Value::as_f64)
+                .map_or(Self::DEFAULT.stroke_width, |w| w as f32),
+            fill_color: color("fill"),
+            marker_color: color("marker-color").unwrap_or(Self::DEFAULT.marker_color),
+            marker_size: prop("marker-size").map_or(Self::DEFAULT.marker_size, parse_marker_size),
+        }
+    }
+
+    fn marker(self, position: GeoPoint) -> MarkerOverlay {
+        MarkerOverlay {
+            position,
+            color: self.marker_color,
+            size: self.marker_size,
+        }
+    }
+
+    /// A stroked line through `coords`, or `None` for fewer than 2 points.
+    fn line(self, coords: &[Value]) -> Option<PathOverlay> {
+        let points = coords_to_geopoints(coords);
+        (points.len() >= 2).then_some(PathOverlay {
+            points,
+            stroke_color: self.stroke_color,
+            stroke_width: self.stroke_width,
+            fill_color: None,
+        })
+    }
+
+    /// The outer ring of `rings` as a filled path, or `None` when the ring is
+    /// absent or has fewer than 3 points.
+    fn polygon(self, rings: &[Value]) -> Option<PathOverlay> {
+        let points = coords_to_geopoints(rings.first()?.as_array()?);
+        (points.len() >= 3).then_some(PathOverlay {
+            points,
+            stroke_color: self.stroke_color,
+            stroke_width: self.stroke_width,
+            fill_color: self.fill_color,
+        })
+    }
+}
+
+fn process_geometry(
+    geom: &Value,
+    style: GeomStyle,
     paths: &mut Vec<PathOverlay>,
     markers: &mut Vec<MarkerOverlay>,
 ) {
+    let coords = geom
+        .get("coordinates")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
     match geom.get("type").and_then(Value::as_str) {
-        Some("Point") => {
-            if let Some(pos) = geojson_point(geom) {
-                markers.push(MarkerOverlay {
-                    position: pos,
-                    color: marker_color,
-                    size: marker_size,
-                });
-            }
-        }
-        Some("MultiPoint") => {
-            if let Some(coords) = geom.get("coordinates").and_then(Value::as_array) {
-                for coord in coords {
-                    if let Some(arr) = coord.as_array()
-                        && let (Some(lon), Some(lat)) = (
-                            arr.first().and_then(Value::as_f64),
-                            arr.get(1).and_then(Value::as_f64),
-                        )
-                    {
-                        markers.push(MarkerOverlay {
-                            position: GeoPoint { lon, lat },
-                            color: marker_color,
-                            size: marker_size,
-                        });
-                    }
-                }
-            }
-        }
-        Some("LineString") => {
-            let pts = geojson_coord_array(geom, "coordinates");
-            if pts.len() >= 2 {
-                paths.push(PathOverlay {
-                    points: pts,
-                    stroke_color,
-                    stroke_width,
-                    fill_color: None,
-                });
-            }
-        }
+        Some("Point") => markers.extend(geopoint(coords).map(|p| style.marker(p))),
+        Some("MultiPoint") => markers.extend(
+            coords_to_geopoints(coords)
+                .into_iter()
+                .map(|p| style.marker(p)),
+        ),
+        Some("LineString") => paths.extend(style.line(coords)),
         Some("MultiLineString") => {
-            if let Some(lines) = geom.get("coordinates").and_then(Value::as_array) {
-                for line in lines {
-                    if let Some(arr) = line.as_array() {
-                        let pts = coords_to_geopoints(arr);
-                        if pts.len() >= 2 {
-                            paths.push(PathOverlay {
-                                points: pts,
-                                stroke_color,
-                                stroke_width,
-                                fill_color: None,
-                            });
-                        }
-                    }
-                }
-            }
+            paths.extend(nested_arrays(coords).filter_map(|line| style.line(line)));
         }
-        Some("Polygon") => {
-            if let Some(rings) = geom.get("coordinates").and_then(Value::as_array)
-                && let Some(outer) = rings.first()
-                && let Some(arr) = outer.as_array()
-            {
-                let pts = coords_to_geopoints(arr);
-                if pts.len() >= 3 {
-                    paths.push(PathOverlay {
-                        points: pts,
-                        stroke_color,
-                        stroke_width,
-                        fill_color,
-                    });
-                }
-            }
-        }
+        Some("Polygon") => paths.extend(style.polygon(coords)),
         Some("MultiPolygon") => {
-            if let Some(polys) = geom.get("coordinates").and_then(Value::as_array) {
-                for poly in polys {
-                    if let Some(rings) = poly.as_array()
-                        && let Some(outer) = rings.first()
-                        && let Some(arr) = outer.as_array()
-                    {
-                        let pts = coords_to_geopoints(arr);
-                        if pts.len() >= 3 {
-                            paths.push(PathOverlay {
-                                points: pts,
-                                stroke_color,
-                                stroke_width,
-                                fill_color,
-                            });
-                        }
-                    }
-                }
-            }
+            paths.extend(nested_arrays(coords).filter_map(|rings| style.polygon(rings)));
         }
         _ => {}
     }
+}
+
+/// The members of `coords` that are arrays. A member of another JSON type is
+/// skipped.
+fn nested_arrays(coords: &[Value]) -> impl Iterator<Item = &[Value]> {
+    coords
+        .iter()
+        .filter_map(|member| member.as_array().map(Vec::as_slice))
 }
 
 /// Parse simplestyle-spec `marker-size`.
@@ -930,29 +886,15 @@ fn parse_marker_size(value: &Value) -> f32 {
     }
 }
 
-fn geojson_point(geom: &Value) -> Option<GeoPoint> {
-    let arr = geom.get("coordinates")?.as_array()?;
-    let lon = arr.first()?.as_f64()?;
-    let lat = arr.get(1)?.as_f64()?;
+/// One GeoJSON position: `[lon, lat, ...]`.
+fn geopoint(position: &[Value]) -> Option<GeoPoint> {
+    let lon = position.first()?.as_f64()?;
+    let lat = position.get(1)?.as_f64()?;
     Some(GeoPoint { lon, lat })
 }
 
-fn geojson_coord_array(geom: &Value, field: &str) -> Vec<GeoPoint> {
-    geom.get(field)
-        .and_then(Value::as_array)
-        .map(|a| coords_to_geopoints(a))
-        .unwrap_or_default()
-}
-
 fn coords_to_geopoints(arr: &[Value]) -> Vec<GeoPoint> {
-    arr.iter()
-        .filter_map(|c| {
-            let pair = c.as_array()?;
-            let lon = pair.first()?.as_f64()?;
-            let lat = pair.get(1)?.as_f64()?;
-            Some(GeoPoint { lon, lat })
-        })
-        .collect()
+    arr.iter().filter_map(|c| geopoint(c.as_array()?)).collect()
 }
 
 #[cfg(test)]
@@ -1783,6 +1725,123 @@ mod tests {
         assert_eq!(paths.len(), 2);
         assert_eq!(paths[0].fill_color, Some(Rgba([255, 0, 0, 255])));
         assert_eq!(paths[1].fill_color, Some(Rgba([255, 0, 0, 255])));
+    }
+
+    #[test]
+    fn test_parse_geojson_feature_without_properties_uses_the_default_style() {
+        let line =
+            r#"{"type":"Feature","geometry":{"type":"LineString","coordinates":[[0,0],[1,1]]}}"#;
+        let (paths, _) = parse_geojson(line);
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0].stroke_color, Rgba([0, 0, 255, 255]));
+        assert!((paths[0].stroke_width - 3.0).abs() < f32::EPSILON);
+        assert_eq!(paths[0].fill_color, None);
+
+        let point = r#"{"type":"Feature","geometry":{"type":"Point","coordinates":[2,3]},"properties":null}"#;
+        let (_, markers) = parse_geojson(point);
+        assert_eq!(markers.len(), 1);
+        assert_eq!(markers[0].color, Rgba([255, 0, 0, 255]));
+        assert!((markers[0].size - 12.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn test_parse_geojson_invalid_color_keeps_the_default() {
+        let geojson = r#"{
+            "type": "Feature",
+            "geometry": {"type": "Point", "coordinates": [0, 0]},
+            "properties": {"marker-color": "not-a-color", "stroke": 7}
+        }"#;
+        let (_, markers) = parse_geojson(geojson);
+        assert_eq!(markers[0].color, Rgba([255, 0, 0, 255]));
+    }
+
+    #[test]
+    fn test_parse_geojson_fill_applies_to_polygons_not_to_lines() {
+        let geojson = r##"{
+            "type": "FeatureCollection",
+            "features": [
+                {"type": "Feature", "properties": {"fill": "#00ff00", "stroke-width": 5},
+                 "geometry": {"type": "LineString", "coordinates": [[0,0],[1,1]]}},
+                {"type": "Feature", "properties": {"fill": "#00ff00", "stroke-width": 5},
+                 "geometry": {"type": "Polygon", "coordinates": [[[0,0],[1,0],[1,1],[0,0]]]}}
+            ]
+        }"##;
+        let (paths, _) = parse_geojson(geojson);
+        assert_eq!(paths.len(), 2);
+        assert_eq!(paths[0].fill_color, None);
+        assert_eq!(paths[1].fill_color, Some(Rgba([0, 255, 0, 255])));
+        assert!((paths[0].stroke_width - 5.0).abs() < f32::EPSILON);
+        assert_eq!(paths[1].points.len(), 4, "only the outer ring is drawn");
+    }
+
+    #[test]
+    fn test_parse_geojson_polygon_draws_the_outer_ring_only() {
+        let geojson = r#"{
+            "type": "Polygon",
+            "coordinates": [
+                [[0,0],[4,0],[4,4],[0,4],[0,0]],
+                [[1,1],[2,1],[2,2],[1,1]]
+            ]
+        }"#;
+        let (paths, _) = parse_geojson(geojson);
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0].points.len(), 5);
+    }
+
+    #[test]
+    fn test_parse_geojson_skips_geometries_with_too_few_points() {
+        for geojson in [
+            r#"{"type":"Point","coordinates":[1]}"#,
+            r#"{"type":"Point","coordinates":["a","b"]}"#,
+            r#"{"type":"Point"}"#,
+            r#"{"type":"LineString","coordinates":[[0,0]]}"#,
+            r#"{"type":"Polygon","coordinates":[[[0,0],[1,1]]]}"#,
+            r#"{"type":"Polygon","coordinates":[]}"#,
+            r#"{"type":"Polygon","coordinates":[7]}"#,
+            r#"{"type":"MultiPoint","coordinates":"none"}"#,
+        ] {
+            let (paths, markers) = parse_geojson(geojson);
+            assert!(paths.is_empty(), "no path for {geojson}");
+            assert!(markers.is_empty(), "no marker for {geojson}");
+        }
+    }
+
+    #[test]
+    fn test_parse_geojson_multi_geometries_skip_members_that_are_not_valid() {
+        let lines = r#"{"type":"MultiLineString","coordinates":[[[0,0],[1,1]],"x",[[2,2]]]}"#;
+        let (paths, _) = parse_geojson(lines);
+        assert_eq!(
+            paths.len(),
+            1,
+            "the string and the 1-point line are skipped"
+        );
+        assert_eq!(paths[0].points.len(), 2);
+
+        let polys =
+            r#"{"type":"MultiPolygon","coordinates":[[[[0,0],[1,0],[1,1]]],5,[[[2,2],[3,3]]],[]]}"#;
+        let (paths, _) = parse_geojson(polys);
+        assert_eq!(paths.len(), 1, "only the first polygon has a valid ring");
+        assert_eq!(paths[0].points.len(), 3);
+
+        let points = r#"{"type":"MultiPoint","coordinates":[[1,2],"x",[3],[4,5]]}"#;
+        let (_, markers) = parse_geojson(points);
+        assert_eq!(markers.len(), 2);
+        assert!((markers[1].position.lon - 4.0).abs() < 1e-9);
+        assert!((markers[1].position.lat - 5.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_parse_geojson_ignores_types_it_does_not_draw() {
+        let collection =
+            r#"{"type":"GeometryCollection","geometries":[{"type":"Point","coordinates":[0,0]}]}"#;
+        let (paths, markers) = parse_geojson(collection);
+        assert!(paths.is_empty());
+        assert!(markers.is_empty());
+
+        let feature = r#"{"type":"Feature","geometry":{"type":"Circle","coordinates":[0,0]}}"#;
+        let (paths, markers) = parse_geojson(feature);
+        assert!(paths.is_empty());
+        assert!(markers.is_empty());
     }
 
     #[test]
