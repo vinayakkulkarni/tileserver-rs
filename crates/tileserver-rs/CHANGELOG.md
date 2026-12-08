@@ -1,5 +1,25 @@
 # Changelog
 
+## [2.43.0](https://github.com/vinayakkulkarni/tileserver-rs/compare/v2.42.0...v2.43.0) (2026-12-08)
+
+
+### Features
+
+* **mcp:** add seven read-only tools for schema, features and tile inspection ([a647b96](https://github.com/vinayakkulkarni/tileserver-rs/commit/a647b968811da0fe7170968a3c0a8b4deed72ae9))
+* **mcp:** search a dynamic STAC source live and report its settings ([a647b96](https://github.com/vinayakkulkarni/tileserver-rs/commit/a647b968811da0fe7170968a3c0a8b4deed72ae9))
+
+
+### Bug Fixes
+
+* **config:** reject max_total_items = 0 ([a647b96](https://github.com/vinayakkulkarni/tileserver-rs/commit/a647b968811da0fe7170968a3c0a8b4deed72ae9))
+* **stac:** keep earlier pages when a later page is not an item collection ([a647b96](https://github.com/vinayakkulkarni/tileserver-rs/commit/a647b968811da0fe7170968a3c0a8b4deed72ae9))
+
+
+### Code Refactoring
+
+* remove dead code, unused dependencies and duplicate helpers ([a647b96](https://github.com/vinayakkulkarni/tileserver-rs/commit/a647b968811da0fe7170968a3c0a8b4deed72ae9))
+* split the functions over the CRAP threshold ([a647b96](https://github.com/vinayakkulkarni/tileserver-rs/commit/a647b968811da0fe7170968a3c0a8b4deed72ae9))
+
 ## [2.42.0](https://github.com/vinayakkulkarni/tileserver-rs/compare/v2.41.5...v2.42.0) (2026-12-07)
 
 
