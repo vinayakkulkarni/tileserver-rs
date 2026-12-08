@@ -578,6 +578,7 @@ pub(crate) struct LayerFeatures {
     /// Layer name.
     pub(crate) name: String,
     /// Side of the tile in the layer's coordinate units (4096 by default).
+    #[cfg_attr(not(feature = "mcp"), allow(dead_code))]
     pub(crate) extent: u32,
     /// Features with geometry in tile coordinates (`0..extent`, y down).
     pub(crate) features: Vec<serde_json::Value>,
@@ -992,17 +993,7 @@ mod geojson_tests {
         };
         let mut map: HashMap<String, Arc<dyn TileSource>> = HashMap::new();
         map.insert("s".to_string(), Arc::new(source));
-        AppState {
-            sources: Arc::new(SourceManager::from_sources(map)),
-            styles: Arc::new(StyleManager::new()),
-            renderer: None,
-            base_url: "http://localhost:8080".into(),
-            render_base_url: "http://127.0.0.1:8080".into(),
-            ui_enabled: false,
-            fonts_dir: None,
-            files_dir: None,
-            upload_dir: None,
-        }
+        AppState::for_tests(SourceManager::from_sources(map), StyleManager::new())
     }
 
     /// One layer `roads` with extent 512 and one point feature at (25, 17).
@@ -1211,17 +1202,7 @@ mod cel_route_tests {
             filters.insert("land".to_string(), Arc::new(filter));
         }
         let manager = SourceManager::from_sources(map).with_filters(filters);
-        let state = AppState {
-            sources: Arc::new(manager),
-            styles: Arc::new(StyleManager::new()),
-            renderer: None,
-            base_url: "http://localhost:8080".to_string(),
-            render_base_url: "http://localhost:8080".to_string(),
-            ui_enabled: false,
-            fonts_dir: None,
-            files_dir: None,
-            upload_dir: None,
-        };
+        let state = AppState::for_tests(manager, StyleManager::new());
         let meta = ReloadMeta {
             config_hash: "test".to_string(),
             loaded_at_unix: 0,

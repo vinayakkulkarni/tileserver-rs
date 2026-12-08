@@ -200,11 +200,7 @@ async fn get_index_json(
     let state = shared.load();
     let mut entries = Vec::with_capacity(state.sources.len() + state.styles.len());
 
-    let key_query = query
-        .key
-        .as_ref()
-        .map(|k| format!("?key={}", urlencoding::encode(k)))
-        .unwrap_or_default();
+    let key_query = crate::sources::key_query(query.key.as_deref());
 
     for metadata in state.sources.all_metadata() {
         entries.push(IndexEntry::Data(Box::new(

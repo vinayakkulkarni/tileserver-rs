@@ -249,14 +249,6 @@ impl MockSource {
         self
     }
 
-    /// Override zoom range.
-    #[must_use]
-    pub fn with_zoom(mut self, minzoom: u8, maxzoom: u8) -> Self {
-        self.meta.minzoom = minzoom;
-        self.meta.maxzoom = maxzoom;
-        self
-    }
-
     /// Serve exact `bytes` (uncompressed PBF) for every tile request.
     #[must_use]
     pub fn with_tile_bytes(mut self, bytes: Vec<u8>) -> Self {

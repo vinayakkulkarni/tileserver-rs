@@ -1094,26 +1094,7 @@ pub fn is_stac_api_url(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://")
 }
 
-/// Convert an XYZ tile to its WGS-84 bounding box `[west, south, east, north]`.
-///
-/// Uses the standard Web Mercator tile→lonlat conversion. The result is the
-/// geographic extent covered by a single tile, suitable for STAC bbox search
-/// which expects WGS-84.
-#[must_use]
-pub fn tile_to_wgs84_bbox(z: u8, x: u32, y: u32) -> [f64; 4] {
-    let n = 2f64.powi(i32::from(z));
-    let lon_west = f64::from(x) / n * 360.0 - 180.0;
-    let lon_east = f64::from(x + 1) / n * 360.0 - 180.0;
-    let lat_north = (std::f64::consts::PI * (1.0 - 2.0 * f64::from(y) / n))
-        .sinh()
-        .atan()
-        .to_degrees();
-    let lat_south = (std::f64::consts::PI * (1.0 - 2.0 * f64::from(y + 1) / n))
-        .sinh()
-        .atan()
-        .to_degrees();
-    [lon_west, lat_south, lon_east, lat_north]
-}
+pub use super::tile_to_wgs84_bbox;
 
 /// Phase 2: search the STAC API for items intersecting a bbox.
 ///

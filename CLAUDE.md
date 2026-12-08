@@ -1309,7 +1309,7 @@ The map viewer (`/styles/[style]`) includes an AI chat panel powered by a browse
 ```
 app/
 ├── components/llm/
-│   ├── Panel.vue              # Chat panel (Sheet/drawer)
+│   ├── Palette.vue            # Chat command palette (expanded / minimized)
 │   ├── MessageList.vue        # Message rendering with markdown
 │   └── Input.vue              # Chat input with send/stop buttons
 ├── composables/

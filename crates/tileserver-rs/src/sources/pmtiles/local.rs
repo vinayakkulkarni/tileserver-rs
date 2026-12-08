@@ -1,7 +1,7 @@
 //! Local file PMTiles source using memory-mapped I/O.
 
 use async_trait::async_trait;
-use pmtiles::{AsyncPmTilesReader, Compression as PmCompression, FileBackend, TileCoord, TileType};
+use pmtiles::{AsyncPmTilesReader, FileBackend, TileCoord, TileType};
 use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -99,7 +99,7 @@ impl LocalPmTilesSource {
         }
 
         // Store tile compression for later use
-        let tile_compression = convert_compression(header.tile_compression);
+        let tile_compression = super::convert_compression(header.tile_compression);
 
         // Try to extract vector_layers from PMTiles metadata JSON
         let vector_layers = match reader.get_metadata().await {
@@ -151,17 +151,6 @@ impl LocalPmTilesSource {
             tile_compression,
             native_format,
         })
-    }
-}
-
-/// Convert PMTiles compression to our compression enum
-fn convert_compression(compression: PmCompression) -> TileCompression {
-    match compression {
-        PmCompression::None => TileCompression::None,
-        PmCompression::Gzip => TileCompression::Gzip,
-        PmCompression::Brotli => TileCompression::Brotli,
-        PmCompression::Zstd => TileCompression::Zstd,
-        PmCompression::Unknown => TileCompression::None,
     }
 }
 

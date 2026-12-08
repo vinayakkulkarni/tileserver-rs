@@ -887,6 +887,7 @@ fn feature_collection_result(
 /// The `TileMetadata` of `source` as JSON. A STAC source also gets a `stac`
 /// object with the settings that decide what its tiles show.
 fn tile_metadata(source: &dyn crate::sources::TileSource) -> serde_json::Value {
+    #[cfg_attr(not(feature = "stac"), allow(unused_mut))]
     let mut metadata = serde_json::json!(source.metadata());
     #[cfg(feature = "stac")]
     if let Some(stac) = source
@@ -1169,17 +1170,10 @@ mod stac_tests {
         .unwrap();
         let mut sources = crate::sources::SourceManager::new();
         sources.load_source(&config).await.unwrap();
-        Arc::new(AppState {
-            sources: Arc::new(sources),
-            styles: Arc::new(crate::styles::StyleManager::new()),
-            renderer: None,
-            base_url: "http://localhost:8080".into(),
-            render_base_url: "http://127.0.0.1:8080".into(),
-            ui_enabled: false,
-            fonts_dir: None,
-            files_dir: None,
-            upload_dir: None,
-        })
+        Arc::new(AppState::for_tests(
+            sources,
+            crate::styles::StyleManager::new(),
+        ))
     }
 
     fn args(value: serde_json::Value) -> SearchStacItemsArgs {
@@ -1500,17 +1494,10 @@ srid = 4326
         let sources = crate::sources::SourceManager::from_configs_with_postgres(&[], Some(&config))
             .await
             .expect("PostGIS must be reachable: set DATABASE_URL");
-        Arc::new(AppState {
-            sources: Arc::new(sources),
-            styles: Arc::new(crate::styles::StyleManager::new()),
-            renderer: None,
-            base_url: "http://localhost:8080".into(),
-            render_base_url: "http://127.0.0.1:8080".into(),
-            ui_enabled: false,
-            fonts_dir: None,
-            files_dir: None,
-            upload_dir: None,
-        })
+        Arc::new(AppState::for_tests(
+            sources,
+            crate::styles::StyleManager::new(),
+        ))
     }
 
     fn body(result: &CallToolResult) -> serde_json::Value {

@@ -1200,17 +1200,7 @@ mod tests {
     use crate::styles::StyleManager;
 
     fn make_test_app_state(source_manager: SourceManager) -> AppState {
-        AppState {
-            sources: Arc::new(source_manager),
-            styles: Arc::new(StyleManager::new()),
-            renderer: None,
-            base_url: "http://localhost:8080".to_string(),
-            render_base_url: "http://localhost:8080".to_string(),
-            ui_enabled: false,
-            fonts_dir: None,
-            files_dir: None,
-            upload_dir: None,
-        }
+        AppState::for_tests(source_manager, StyleManager::new())
     }
 
     fn make_test_shared_state(source_manager: SourceManager) -> SharedState {

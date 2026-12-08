@@ -146,17 +146,10 @@ mod tests {
     use crate::styles::StyleManager;
 
     fn minimal_state() -> Arc<AppState> {
-        Arc::new(AppState {
-            sources: Arc::new(SourceManager::new()),
-            styles: Arc::new(StyleManager::new()),
-            renderer: None,
-            base_url: "http://localhost:8080".into(),
-            render_base_url: "http://127.0.0.1:8080".into(),
-            ui_enabled: false,
-            fonts_dir: None,
-            files_dir: None,
-            upload_dir: None,
-        })
+        Arc::new(AppState::for_tests(
+            SourceManager::new(),
+            StyleManager::new(),
+        ))
     }
 
     #[test]
