@@ -69,7 +69,7 @@ describe('trackersAllowed', () => {
       trackersAllowed(
         {
           webdriver: false,
-          hostname: 'preview.tileserver-marketing.pages.dev',
+          hostname: 'tileserver-marketing.geoql.workers.dev',
         },
         hosts,
       ),

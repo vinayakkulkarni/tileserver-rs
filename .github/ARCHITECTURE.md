@@ -45,10 +45,10 @@ tileserver-rs is distributed as a **single self-contained binary**, similar to [
 
 | Platform | Architecture | Runner | Target Triple | Status |
 |----------|-------------|--------|---------------|--------|
-| macOS | ARM64 (Apple Silicon) | `macos-14` | `aarch64-apple-darwin` | ✅ |
-| macOS | x86_64 (Intel) | `macos-13` | `x86_64-apple-darwin` | ✅ |
-| Linux | x86_64 | `ubuntu-latest` | `x86_64-unknown-linux-gnu` | ✅ |
-| Linux | ARM64 | `ubuntu-latest` + cross | `aarch64-unknown-linux-gnu` | ✅ |
+| macOS | ARM64 (Apple Silicon) | `macos-latest` | `aarch64-apple-darwin` | ✅ |
+| macOS | x86_64 (Intel) | — | `x86_64-apple-darwin` | ❌ No release binary (build from source) |
+| Linux | x86_64 | `ubuntu-24.04` | `x86_64-unknown-linux-gnu` | ✅ |
+| Linux | ARM64 | `ubuntu-24.04-arm` | `aarch64-unknown-linux-gnu` | ✅ |
 | Windows | x86_64 | `windows-latest` | `x86_64-pc-windows-msvc` | 🚧 Planned |
 | Windows | ARM64 | `windows-latest` | `aarch64-pc-windows-msvc` | 🚧 Planned |
 
@@ -173,8 +173,8 @@ Options:
 
 | Workflow | File | Purpose | Trigger |
 |----------|------|---------|---------|
-| Deploy Docs | `deploy-docs.yml` | Build & deploy docs to CF Pages | Push to `main` (`apps/docs/**`), manual |
-| Deploy Marketing | `deploy-marketing.yml` | Build & deploy marketing to CF Pages | Push to `main` (`apps/marketing/**`), manual |
+| Deploy Docs | `deploy-docs.yml` | Build & deploy docs to Cloudflare Workers | Push to `main` (`apps/docs/**`), manual |
+| Deploy Marketing | `deploy-marketing.yml` | Build & deploy marketing to Cloudflare Workers | Push to `main` (`apps/marketing/**`), manual |
 
 ### Utilities
 
@@ -185,12 +185,12 @@ Options:
 ## GitHub Actions Runners
 
 ### macOS
-- **macos-14**: M1/M2 (Apple Silicon) - ARM64 native
-- **macos-13**: Intel - x86_64 native
+- **macos-latest**: Apple Silicon - ARM64 native. The release build checks that the binary's deployment target stays at macOS 11.
+- No Intel runner is used. There is no x86_64 macOS release binary.
 
 ### Linux
-- **ubuntu-latest**: x86_64 native
-- For ARM64: Use cross-compilation or self-hosted ARM runners
+- **ubuntu-24.04**: x86_64 native
+- **ubuntu-24.04-arm**: ARM64 native
 
 ### Windows
 - **windows-latest**: x86_64 native

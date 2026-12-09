@@ -7,7 +7,7 @@
 
 ## Skills Integration & Priority
 
-The frontend uses **vue-best-practices**, **nuxt-best-practices**, and **nuxt-seo-best-practices** skills from `.claude/skills/`. The backend uses **rust-skills** (179 rules). These provide generic guidelines.
+The frontend uses **vue-best-practices**, **nuxt-best-practices**, and **nuxt-seo-best-practices** skills from `.claude/skills/`. The backend uses **rust-skills** (265 rules across 26 categories). These provide generic guidelines.
 
 **Priority rule: This CLAUDE.md ALWAYS takes precedence over generic skills when they conflict.**
 
@@ -59,14 +59,13 @@ The frontend uses **vue-best-practices**, **nuxt-best-practices**, and **nuxt-se
 - **Clap** - CLI argument parsing
 - **mbgl-sys** - FFI bindings to MapLibre Native C++ for server-side rendering
 - **mlt-core** - MLT tile parsing and decoding (optional, `mlt` feature)
-- **prost** - Protobuf encoding for MVT tile generation (optional, `mlt` feature)
-- **geo-types** - Geometry types used by mlt-core (optional, `mlt` feature)
+- **prost** - Protobuf encoding of MVT tiles for the GeoParquet and DuckDB sources (optional, `geoparquet` and `duckdb` features)
 
 ### Frontend (Nuxt 4)
-- **Nuxt 4** (v3.15) - Vue 3.5 framework with `app/` directory structure
+- **Nuxt 4** (v4.7) - Vue 3.6 framework with `app/` directory structure
 - **Tailwind CSS v4** - Utility-first styling with `@tailwindcss/vite`
 - **shadcn-vue** - UI components (configured at `app/components/ui/`)
-- **MapLibre GL JS v4** - Map rendering
+- **MapLibre GL JS v6** - Map rendering
 - **maplibre-gl-inspect** - Tile inspector
 - **VueUse** - Vue composition utilities
 - **TanStack AI Vue** - AI chat with `useChat` hook and `stream()` adapter
@@ -74,7 +73,8 @@ The frontend uses **vue-best-practices**, **nuxt-best-practices**, and **nuxt-se
 - **motion-v** - Vue animation library for UI transitions
 
 ### Infrastructure
-- **Bun workspaces** - Monorepo package management
+- **pnpm workspaces** (pnpm 12) - Monorepo package management. Packages and catalogs are in `pnpm-workspace.yaml`
+- **Cloudflare Workers** (static assets) - Hosts the docs site and the marketing site. See [Docs and Marketing Sites](#docs-and-marketing-sites-cloudflare-workers)
 - **Docker** - Containerized deployment
 - **Multi-stage builds** - Optimized image size
 
@@ -103,7 +103,7 @@ interface StyleInfo {  // NO! Types don't belong in components!
 }
 
 // ❌ WRONG - NEVER DO THIS
-// app/composables/useMapStyles.ts
+// app/composables/use-map-style.ts
 export interface TileJSON { ... }  // NO! Types don't belong in composables!
 
 // ✅ CORRECT - Types in dedicated files
@@ -150,14 +150,14 @@ function process(input: TileJSON): ProcessedData { ... }
 Composable files should **ONLY** export functions. Types are imported from type files.
 
 ```typescript
-// ❌ WRONG - app/composables/useMapStyles.ts
+// ❌ WRONG - app/composables/use-map-style.ts
 export type Style = '...';  // NO! Types don't belong here
 export interface TileJSON { ... }  // NO!
-export function useMapStyles() { ... }
+export function useMapStyle() { ... }
 
-// ✅ CORRECT - app/composables/useMapStyles.ts
+// ✅ CORRECT - app/composables/use-map-style.ts
 import type { Style, TileJSON } from '~/types';
-export function useMapStyles() { ... }  // Only export functions
+export function useMapStyle() { ... }  // Only export functions
 ```
 
 ### 🚨 Rule #5: Component Naming - Don't Duplicate Folder Prefix
@@ -363,26 +363,25 @@ const uploadMutation = useUploadFileMutation();
 await uploadMutation.mutateAsync(file);
 ```
 
-### 🚨 Rule #13: Always Use Bun Workspace Catalogs for Dependencies
+### 🚨 Rule #13: Always Use pnpm Workspace Catalogs for Dependencies
 
-**NEVER hardcode dependency versions in workspace packages.** All versions are managed centrally in the root `package.json` catalogs.
+**NEVER hardcode dependency versions in workspace packages.** All versions are managed centrally in the `catalogs:` block of `pnpm-workspace.yaml`.
+
+```yaml
+# pnpm-workspace.yaml — versions defined HERE
+catalogs:
+  default:
+    nuxt: ^4.7.1
+  client:
+    zod: ^4.6.7
+```
 
 ```json
-// Root package.json — versions defined HERE
-{
-  "workspaces": {
-    "catalogs": {
-      "default": { "vue": "^3.5.29", ... },
-      "client": { "pmtiles": "^4.4.0", ... }
-    }
-  }
-}
-
 // ❌ WRONG - Hardcoded version in workspace package
 // apps/client/package.json
 {
   "dependencies": {
-    "pmtiles": "^4.4.0"
+    "zod": "^4.6.7"
   }
 }
 
@@ -390,20 +389,24 @@ await uploadMutation.mutateAsync(file);
 // apps/client/package.json
 {
   "dependencies": {
-    "pmtiles": "catalog:client"
+    "zod": "catalog:client"
   }
 }
 ```
 
 **Which catalog to use:**
-- `catalog:default` — Shared packages used across all workspace apps (vue, nuxt, tailwindcss, vueuse, etc.)
-- `catalog:client` — Packages specific to `@tileserver-rs/client` (deck.gl, tanstack, maplibre-gl-inspect, etc.)
+- `catalog:default` — Shared packages used across the workspace apps (vue, nuxt, tailwindcss, vueuse, etc.)
+- `catalog:client` — Packages specific to `@tileserver-rs/client`
 - `catalog:marketing` — Packages specific to `@tileserver-rs/marketing`
+- `catalog:docs` — Packages specific to `@tileserver-rs/docs`
+- `catalog:benchmarks` — Packages specific to `benchmarks/`
 
 **When adding a NEW dependency:**
-1. Add the version to the appropriate catalog in root `package.json`
+1. Add the version to the appropriate catalog in `pnpm-workspace.yaml`
 2. Reference it as `"catalog:client"` (or `"catalog:default"`) in the workspace package
 3. Run `pnpm install` to verify resolution
+
+**Prerelease versions:** pin them exactly (`vue: 3.6.0-rc.18`, no caret). A caret on a prerelease installs a second copy of the package.
 
 ### 🚨 Rule #14: NEVER Create Barrel Exports in Auto-Imported Directories
 
@@ -475,13 +478,13 @@ emit('toggle-visibility', id, true);
 ```typescript
 // ❌ WRONG - app/composables/use-dashboard.ts (auto-import inside composable)
 export function useDashboard() {
-  const { styles } = useMapStyles(); // auto-imported → cycle
+  const { style } = useMapStyle(styleId); // auto-imported → cycle
 }
 
 // ✅ CORRECT - direct relative import
-import { useMapStyles } from './use-map-styles';
+import { useMapStyle } from './use-map-style';
 export function useDashboard() {
-  const { styles } = useMapStyles();
+  const { style } = useMapStyle(styleId);
 }
 ```
 
@@ -516,7 +519,7 @@ export interface SomeProps {
 
 ### 🚨 Rule #18: Use Zod v4 Syntax — NEVER Zod 3 Deprecated Patterns
 
-**If/when Zod is added to the project, use Zod v4.3+ syntax. Old `z.string().email()`-style validators are deprecated.**
+**Zod v4 is a dependency (`catalog:client`, used in `app/lib/chat-db.ts`). Use Zod v4.3+ syntax. Old `z.string().email()`-style validators are deprecated.**
 
 ```typescript
 // ❌ WRONG - Zod 3 string method validators (deprecated)
@@ -798,10 +801,10 @@ tileserver-rs/
 │   │   │   ├── components/
 │   │   │   │   └── ui/                # shadcn-vue components
 │   │   │   ├── composables/           # Vue composables
-│   │   │   │   ├── useDataSource.ts   # Single data source fetching
-│   │   │   │   ├── useDataSources.ts  # All data sources listing
-│   │   │   │   ├── useMapStyle.ts     # Single style fetching
-│   │   │   │   └── useMapStyles.ts    # All styles listing
+│   │   │   │   ├── use-tileserver-data.ts # Styles + data sources for the home page
+│   │   │   │   ├── use-map-style.ts       # Single style fetching
+│   │   │   │   ├── use-style-viewer.ts    # Style map viewer state
+│   │   │   │   └── use-data-inspector.ts  # Data inspector state
 │   │   │   ├── types/                 # Frontend TypeScript types
 │   │   │   │   ├── index.ts           # Barrel export
 │   │   │   │   ├── data.ts            # Data/TileJSON types
@@ -816,15 +819,16 @@ tileserver-rs/
 │   │   ├── nuxt.config.ts             # Nuxt configuration
 │   │   └── package.json               # @tileserver-rs/client
 │   │
-│   ├── docs/                          # Docus v3 documentation site
+│   ├── docs/                          # Documentation site (Nuxt 4 + @nuxt/content)
 │   │   ├── content/                   # Markdown documentation files
-│   │   ├── nuxt.config.ts             # Nuxt/Docus configuration
-│   │   └── package.json               # @tileserver-rs/docs (excluded from workspace)
+│   │   ├── nuxt.config.ts             # Nuxt configuration + Cloudflare Worker settings
+│   │   └── package.json               # @tileserver-rs/docs (workspace package)
 │   │
 │   └── marketing/                     # Marketing landing page
 │       ├── app/                       # Nuxt 4 app directory
-│       ├── nuxt.config.ts             # Nuxt configuration
-│       └── package.json               # @tileserver-rs/marketing (excluded from workspace)
+│       ├── server/                    # Byte-range middleware for the demo video
+│       ├── nuxt.config.ts             # Nuxt configuration + Cloudflare Worker settings
+│       └── package.json               # @tileserver-rs/marketing (workspace package)
 │
 ├── crates/
 │   ├── tileserver-rs/                 # Binary crate (Rust backend)
@@ -853,7 +857,8 @@ tileserver-rs/
 │   ├── dev-postgres.toml              # Development with PostGIS + OGC API
 │   ├── geoparquet.toml                # GeoParquet source testing
 │   └── benchmark-raster.toml          # Raster benchmark config
-├── package.json                       # Root workspace (bun workspaces)
+├── package.json                       # Root scripts (pnpm)
+├── pnpm-workspace.yaml                # Workspace packages + dependency catalogs
 ├── Dockerfile                         # Multi-stage Docker build
 ├── deploy/                            # Deployment manifests (split by target)
 │   ├── README.md                      # Routing docs: which dir to use when
@@ -872,9 +877,22 @@ tileserver-rs/
 
 ---
 
+## Docs and Marketing Sites (Cloudflare Workers)
+
+`apps/docs` (docs.tileserver.app) and `apps/marketing` (tileserver.app) are Cloudflare Workers with static assets. Cloudflare Pages is not used.
+
+- **Preset:** Nitro `cloudflare_module`. The build writes `.output/server/wrangler.json`.
+- **Worker settings:** `nitro.cloudflare.wrangler` in each `nuxt.config.ts` (name, custom domain, bindings). Do NOT add a `wrangler.json` file to the repository.
+- **Deploy:** `.github/workflows/deploy-docs.yml` and `deploy-marketing.yml` run `wrangler deploy --config .output/server/wrangler.json` on a push to `main`.
+- **Headers:** Workers static assets send no security or CORS headers by default. The `/**` route rule in each `nuxt.config.ts` sets them. Nitro writes the route rules to `.output/public/_headers`.
+- **Byte ranges:** Workers static assets ignore the `Range` header, and Safari needs `206` responses to play a video. Put a video in `apps/marketing/public/_videos/`, not in `public/videos/`. `server/middleware/video-range.ts` serves it at `/videos/<name>`. Bind the URL in the template (`:src`), because no file is at that path for the bundler to resolve.
+- **Docs database:** the docs Worker has one D1 binding (`DB`) for the Nuxt Content page index.
+
+---
+
 ## Rust Backend Conventions
 
-> **When modifying files under `src/`, follow the 179 Rust best practice rules in [`.claude/skills/rust-skills/SKILL.md`](.claude/skills/rust-skills/SKILL.md).**
+> **When modifying files under `src/`, follow the 265 Rust best practice rules in [`.claude/skills/rust-skills/SKILL.md`](.claude/skills/rust-skills/SKILL.md).**
 > Priority: Ownership & Borrowing, Error Handling, Memory Optimization (CRITICAL) > API Design, Async, Compiler Optimization (HIGH) > the rest.
 
 ### 1. Error Handling - Use Custom Error Types
@@ -950,23 +968,36 @@ app/pages/
 
 ### 2. Composables Pattern
 
+A composable does not call `$fetch` or `useFetch`. It wraps a query from `app/utils/api/` (Rule #12).
+
 ```typescript
-// app/composables/useMapStyles.ts
-export async function useMapStyles() {
-  const { data } = await useFetch<Style[]>('/styles.json');
-  return { styles: data };
+// app/composables/use-map-style.ts
+import { useQuery } from '@tanstack/vue-query';
+import { fetchVectorStyle } from '~/utils/api/styles';
+import { MAP_STYLES_QUERY_KEYS } from '~/utils/query-keys';
+
+export function useMapStyle(styleId: MaybeRef<string>) {
+  const queryOptions = computed(() => ({
+    queryKey: MAP_STYLES_QUERY_KEYS.style(toValue(styleId), false),
+    queryFn: () => fetchVectorStyle(toValue(styleId)),
+  }));
+  const { data: style, isLoading, error } = useQuery(queryOptions);
+  return { style, isLoading, error };
 }
 ```
 
 ### 3. Type-Safe Fetch
 
 ```typescript
+// app/utils/api/server/queries.ts
 // ✅ CORRECT - Type the response
-const { data } = await useFetch<TileJSON>(`/data/${id}.json`);
+async function fetchPing(): Promise<PingResponse> {
+  return await $fetch<PingResponse>(apiUrl('/ping'));
+}
 
 // ❌ WRONG - Untyped with cast
-const { data } = await useFetch(`/data/${id}.json`);
-const tileJSON = data.value as TileJSON; // BAD!
+const data = await $fetch(apiUrl('/ping'));
+const ping = data as PingResponse; // BAD!
 ```
 
 ### 4. MapLibre Integration
@@ -1068,7 +1099,7 @@ path = "/data/styles/osm-bright/style.json"
 
 ## Native MapLibre Rendering Architecture
 
-The project uses **MapLibre Native** (C++) for server-side raster tile generation, similar to tileserver-gl. This provides fast rendering (~100-800ms per tile) compared to browser-based approaches.
+The project uses **MapLibre Native** (C++) for server-side raster tile generation, similar to tileserver-gl. This is faster than browser-based approaches. The benchmark page has the measured numbers.
 
 ### Architecture
 
@@ -1128,9 +1159,8 @@ cmake --build build-macos-metal --target mbgl-core mlt-cpp -j8
 
 ### Performance
 
-- **Warm cache**: ~100ms per tile
-- **Cold cache**: ~700-800ms per tile (includes remote tile fetching)
-- **Static images**: ~3s for 800x600 (depends on tile count)
+- **Raster style render** (`protomaps-light`): 152 requests per second, 68 ms average latency
+- Source: `apps/docs/content/2.benchmarks/1.performance.md`. Do not give other numbers without a new benchmark run.
 
 ---
 
@@ -1150,8 +1180,7 @@ MLT is a next-generation vector tile format from the MapLibre project, designed 
 
 ```
 src/transcode.rs  (feature-gated: mlt)
-├── MvtProto module       ─ Prost-derived MVT protobuf types (Tile, Layer, Feature, Value);
-│                            retained as the standalone MVT codec used by benches/tests only
+├── transcode_tile_blocking() ─ Async entry point: runs transcode_tile() on the blocking pool
 ├── transcode_tile()      ─ Public API: dispatches format conversion
 ├── mvt_to_mlt()          ─ Phase 2: MVT → MLT via mlt-core mvt_to_tile_layers + TileLayer::encode
 ├── mlt_to_mvt()          ─ Phase 3: MLT → MVT via mlt-core's native tile_layers_to_mvt
@@ -1160,13 +1189,13 @@ src/transcode.rs  (feature-gated: mlt)
 
 ### How Transcoding Works
 
-When a client requests a tile in a different format than the source provides (e.g., requesting `.pbf` from an MLT source), the `get_tile` handler in `main.rs` detects the mismatch and calls `transcode_tile()`. The MLT→MVT flow:
+When a client requests a tile in a different format than the source provides (e.g., requesting `.pbf` from an MLT source), the tile handler in `routes/data.rs` detects the mismatch and calls `transcode_tile_blocking()`. The MLT→MVT flow:
 
 1. Detect source format vs requested format
 2. Decompress tile data if gzip-compressed
 3. Parse MLT tile using `mlt_core::Parser::parse_layers()`
 4. Decode each `Layer::Tag01` directly into a row-oriented `TileLayer` via `Layer01::into_tile()`
-5. Encode the layers as MVT via `mlt_core::mvt::tile_layers_to_mvt()` (backed by the `fast-mvt` crate)
+5. Encode the layers as MVT via `mlt_core::mvt::tile_layers_to_mvt()`
 6. Return transcoded tile bytes with correct `Content-Type`
 
 ### Key Implementation Details
@@ -1175,7 +1204,7 @@ When a client requests a tile in a different format than the source provides (e.
   `_layer`/`_extent` injected-property convention used by the older GeoJSON bridge is not needed
 - `Layer::Unknown` variants carry tags this mlt-core version cannot model as MVT and are skipped
 - Geometry command encoding, zigzag coordinates, and key/value interning are handled inside
-  `fast-mvt` rather than hand-rolled in this crate
+  mlt-core rather than hand-rolled in this crate
 - Fallback: if transcoding fails, the original tile is served with a warning log
 ---
 
@@ -1197,10 +1226,11 @@ cargo build --release    # Release build
 cargo run -- --config config.toml  # Run server
 ```
 
-### Docker (planned)
+### Docker
 ```bash
-docker compose up        # Start with Docker
-docker compose build     # Rebuild images
+docker compose -f deploy/local/compose.yml up -d     # Start (build from source)
+docker compose -f deploy/local/compose.yml build     # Rebuild the image
+docker compose -f deploy/prod/compose.yml -f deploy/prod/compose.override.yml up -d   # Production
 ```
 
 ---
@@ -1210,20 +1240,36 @@ docker compose build     # Rebuild images
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `RUST_LOG` | Log level (error, warn, info, debug, trace) | `info` |
-| `CONFIG_PATH` | Path to config.toml | `config.toml` |
-| `HOST` | Server host | `0.0.0.0` |
-| `PORT` | Server port | `8080` |
+| `TILESERVER_CONFIG` | Path to the configuration file (`--config`) | none (auto-detect from the data path) |
+| `TILESERVER_HOST` | Server host (`--host`) | `0.0.0.0` |
+| `TILESERVER_PORT` | Server port (`--port`) | `8080` |
+| `TILESERVER_PUBLIC_URL` | Public URL for the tile URLs in TileJSON (`--public-url`) | none |
+| `TILESERVER_CACHE_DIR` | Directory for scratch and cache state (`--cache-dir`) | `<temp dir>/tileserver-rs` |
+| `TILESERVER_UI` | Enable the web UI (`--ui`) | `true` |
+
+The source of truth is `crates/tileserver-rs/src/cli.rs`.
 
 ---
 
 ## Cargo Features
 
+The source of truth is the `[features]` table in `crates/tileserver-rs/Cargo.toml`. The docs page `apps/docs/content/1.getting-started/3.config.md` must agree with it.
+
 ```toml
 [features]
-default = []
-http = ["reqwest"]      # HTTP PMTiles support
-mlt = ["mlt-core", "prost", "geo-types"]  # MLT transcoding support
-# s3 = ["aws-sdk-s3"]   # S3 PMTiles support (planned)
+default = ["postgres", "raster", "mlt", "cloud", "stac", "dem", "cel"]
+
+# Opt-in (never in default)
+frontend = ["rust-embed"]         # Embed apps/client/.output/public in the binary
+geoparquet = [...]                # GeoParquet sources
+duckdb = [...]                    # DuckDB sources
+sftp = [...]                      # PMTiles over SFTP
+mcp = [...]                       # MCP server (stdio + Streamable HTTP)
+mcp-persistence = ["mcp"]         # SQLite store for MCP OAuth state
+```
+
+- `mlt = ["mlt-core"]`. There is no `http` feature: HTTP PMTiles is always compiled.
+- The `frontend` feature needs a client build first: `pnpm --filter @tileserver-rs/client run build`.
 
 ---
 

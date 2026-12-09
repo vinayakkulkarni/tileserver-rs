@@ -73,7 +73,7 @@ describe('trackersAllowed', () => {
   it('blocks hosts outside the allow list', () => {
     expect(
       trackersAllowed(
-        { webdriver: false, hostname: 'preview.tileserver-docs.pages.dev' },
+        { webdriver: false, hostname: 'tileserver-rs-docs.geoql.workers.dev' },
         hosts,
       ),
     ).toBe(false);

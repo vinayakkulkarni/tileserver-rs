@@ -11,6 +11,19 @@ const analytics = {
   analyticsHosts: 'tileserver.app',
 };
 
+// Workers static assets send no security or CORS headers. The route rule
+// below sets these three on every response.
+const assetHeaders = {
+  'x-content-type-options': 'nosniff',
+  'referrer-policy': 'strict-origin-when-cross-origin',
+  'access-control-allow-origin': '*',
+};
+// Workers static assets revalidate on each request by default. This gives
+// the files in public/ a four-hour cache.
+const publicFileCache = {
+  'cache-control': 'public, max-age=14400, must-revalidate',
+};
+
 export default defineNuxtConfig({
   modules: [
     'shadcn-nuxt',
@@ -47,7 +60,8 @@ export default defineNuxtConfig({
   app: {
     head: {
       htmlAttrs: { lang: 'en' },
-      title: 'Tileserver RS - One Binary for Vector, Raster, COG and PostGIS Tiles',
+      title:
+        'Tileserver RS - One Binary for Vector, Raster, COG and PostGIS Tiles',
       meta: [
         { charset: 'utf-8' },
         { name: 'viewport', content: 'width=device-width, initial-scale=1' },
@@ -64,7 +78,8 @@ export default defineNuxtConfig({
         { name: 'theme-color', content: '#111119' },
         {
           property: 'og:title',
-          content: 'Tileserver RS - One Binary for Vector, Raster, COG and PostGIS Tiles',
+          content:
+            'Tileserver RS - One Binary for Vector, Raster, COG and PostGIS Tiles',
         },
         {
           property: 'og:description',
@@ -76,7 +91,8 @@ export default defineNuxtConfig({
         { name: 'twitter:card', content: 'summary_large_image' },
         {
           name: 'twitter:title',
-          content: 'Tileserver RS - One Binary for Vector, Raster, COG and PostGIS Tiles',
+          content:
+            'Tileserver RS - One Binary for Vector, Raster, COG and PostGIS Tiles',
         },
         {
           name: 'twitter:description',
@@ -179,8 +195,30 @@ export default defineNuxtConfig({
 
   compatibilityDate: '2025-06-28',
 
+  routeRules: {
+    '/**': { headers: assetHeaders },
+    '/fonts/**': { headers: publicFileCache },
+    '/videos/**': { headers: publicFileCache },
+  },
+
   nitro: {
-    preset: 'cloudflare-pages',
+    preset: 'cloudflare_module',
+    cloudflare: {
+      // Nitro writes .output/server/wrangler.json from the block below, so
+      // this file is the only place that holds the Worker settings.
+      deployConfig: true,
+      nodeCompat: true,
+      wrangler: {
+        name: 'tileserver-marketing',
+        compatibility_date: '2026-12-01',
+        // tileserver.app is the only entry point. Without this, each
+        // `wrangler deploy` turns tileserver-marketing.<account>.workers.dev
+        // back on.
+        workers_dev: false,
+        routes: [{ pattern: 'tileserver.app', custom_domain: true }],
+        observability: { enabled: true },
+      },
+    },
     prerender: {
       crawlLinks: true,
       routes: ['/'],

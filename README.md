@@ -79,6 +79,7 @@ Numbers are from the October 2026 quiet-host benchmarks, including the rows wher
 - [Installation](#installation)
   - [Using Docker](#using-docker)
   - [Building from Source](#building-from-source)
+- [MCP Server](#mcp-server)
 - [Configuration](#configuration)
 - [API Endpoints](#api-endpoints)
 - [Deploy](#deploy)
@@ -116,8 +117,8 @@ apt-get install ninja-build ccache libuv1-dev libglfw3-dev cmake
 # Build MapLibre Native
 cd crates/mbgl-sys/vendor/maplibre-native
 git submodule update --init --recursive
-cmake --preset linux
-cmake --build build-linux --target mbgl-core mlt-cpp -j8
+cmake --preset linux-opengl
+cmake --build build-linux-opengl --target mbgl-core mlt-cpp -j8
 ```
 
 **After building MapLibre Native:**
@@ -140,7 +141,7 @@ You should see `Building with real MapLibre Native renderer` in the build output
 ./tileserver-rs --config config.toml
 
 # Using Docker
-docker compose up -d
+docker compose -f deploy/local/compose.yml up -d
 ```
 
 The server auto-detects `.pmtiles`, `.mbtiles`, `style.json`, fonts, and GeoJSON files from the given path. See the [Auto-Detect Guide](https://docs.tileserver.app/guides/auto-detect) for details.
@@ -165,9 +166,10 @@ Download the latest release from [GitHub Releases](https://github.com/vinayakkul
 | Platform | Architecture | Download |
 |----------|--------------|----------|
 | macOS | Apple Silicon (ARM64) | `tileserver-rs-aarch64-apple-darwin.tar.gz` |
-| macOS | Intel (x86_64) | `tileserver-rs-x86_64-apple-darwin.tar.gz` |
 | Linux | x86_64 | `tileserver-rs-x86_64-unknown-linux-gnu.tar.gz` |
 | Linux | ARM64 | `tileserver-rs-aarch64-unknown-linux-gnu.tar.gz` |
+
+There is no pre-built binary for Intel macOS. Build from source.
 
 ```bash
 # macOS ARM64 (Apple Silicon)
@@ -246,6 +248,27 @@ pnpm run build:client
 ```
 
 > **Note:** The `--recursive` flag fetches the MapLibre Native submodule (~200MB) required for native raster rendering. If the clone times out, use `git submodule update --init --depth 1` for a shallow clone. See [CONTRIBUTING.md](./CONTRIBUTING.md) for detailed setup instructions.
+
+## MCP Server
+
+tileserver-rs has an [MCP](https://modelcontextprotocol.io) server with 18 read-only tools. An AI agent can list sources and styles, read a tile as GeoJSON, inspect a tile, render a static map, query PostGIS features with a CQL2 filter and search STAC imagery.
+
+The MCP server is an opt-in Cargo feature. The release binaries and Docker images do not include it.
+
+```bash
+cargo install --git https://github.com/vinayakkulkarni/tileserver-rs --features mcp
+
+# stdio transport, for Claude Desktop, Cursor and Claude Code
+tileserver-rs mcp-stdio --config config.toml
+```
+
+For the Streamable HTTP transport at `/mcp`, authentication and OAuth, see the [MCP guide](https://docs.tileserver.app/guides/mcp).
+
+### Try it on Glama
+
+[![tileserver-rs MCP server – quality and maintenance score on Glama](https://glama.ai/mcp/servers/vinayakkulkarni/tileserver-rs/badges/score.svg)](https://glama.ai/mcp/servers/vinayakkulkarni/tileserver-rs)
+
+The [Glama listing](https://glama.ai/mcp/servers/vinayakkulkarni/tileserver-rs) shows each tool with its schema and a quality score. You can also test the server online with the [MCP Inspector](https://glama.ai/mcp/inspector) before you install it. The Glama build has a small sample tile source and no map renderer, so `tileserver_render_static_map` returns an error there.
 
 ## Configuration
 
@@ -437,10 +460,7 @@ See [data/configs/example.toml](./data/configs/example.toml) for a complete exam
 /styles/protomaps-light/14/8192/5461@2x.webp      # 1024x1024 WebP @ 2x (retina)
 ```
 
-**Performance:**
-- Warm cache: ~100ms per tile
-- Cold cache: ~700-800ms per tile (includes tile fetching)
-- Static images: ~3s for 800x600
+**Performance:** the [benchmark page](https://docs.tileserver.app/benchmarks/performance) gives 152 requests per second at 68 ms average latency for raster style tiles (`protomaps-light`).
 
 **Static Image Types:**
 - **Center**: `{lon},{lat},{zoom}[@{bearing}[,{pitch}]]`
@@ -529,11 +549,16 @@ tileserver-rs/
 │   │   └── benchmark-raster.toml # Raster benchmark config
 │   ├── styles/              # MapLibre GL style JSONs
 │   ├── tiles/, fonts/, raster/, overture/, postgres-dev/
-├── deploy/                  # Deployment manifests
-│   ├── compose.yml          # Docker Compose (base)
-│   ├── compose.dev.yml      # Docker Compose (development overrides)
-│   ├── compose.prod.yml     # Docker Compose (production overrides)
-│   └── docker-entrypoint.sh # Container entrypoint
+├── deploy/                  # Deployment manifests (see deploy/README.md)
+│   ├── local/               # Local development
+│   │   ├── compose.yml          # Base: build from source
+│   │   ├── compose.override.yml # Adds the postgres-dev container
+│   │   └── docker-entrypoint.sh
+│   ├── prod/                # Single-node production
+│   │   ├── compose.yml          # Base: ghcr.io image
+│   │   ├── compose.override.yml # Resource limits, 0.0.0.0 bind
+│   │   └── docker-entrypoint.sh
+│   └── benchmarks/          # Pointer to benchmarks/
 ├── homebrew/                # Homebrew formula (tileserver-rs.rb)
 ├── Cargo.toml               # Virtual workspace manifest
 ├── Cargo.lock
@@ -590,23 +615,27 @@ fly volumes create tile_data --size 10 --region iad
 
 ## Deployments
 
-### Documentation Site (docs.tileserver.app)
+The documentation site and the marketing site are Cloudflare Workers with static assets. GitHub Actions deploys them. Cloudflare Pages is not used.
 
-The docs site is deployed automatically via Cloudflare Pages (linked repo). Any changes to `docs/` trigger a rebuild.
+| Site | Domain | Source | Worker | Workflow |
+|------|--------|--------|--------|----------|
+| Documentation | [docs.tileserver.app](https://docs.tileserver.app) | `apps/docs/` | `tileserver-rs-docs` | `.github/workflows/deploy-docs.yml` |
+| Marketing | [tileserver.app](https://tileserver.app) | `apps/marketing/` | `tileserver-marketing` | `.github/workflows/deploy-marketing.yml` |
 
-### Marketing Site (tileserver.app)
+**How a deploy works:**
 
-The marketing/landing page is deployed via GitHub Actions to a separate CF Pages project.
+1. A push to `main` that changes `apps/docs/**` or `apps/marketing/**` starts the workflow for that site. You can also start a workflow by hand (`workflow_dispatch`).
+2. `nuxt build` uses the Nitro `cloudflare_module` preset. The build writes the Worker settings to `.output/server/wrangler.json`.
+3. `wrangler deploy --config .output/server/wrangler.json` uploads the Worker and its static assets.
 
-**Setup (one-time):**
+**Worker settings:** the name, the custom domain and the bindings are in `nitro.cloudflare.wrangler` in each `nuxt.config.ts`. There is no `wrangler.json` file in the repository. The docs Worker has one D1 database binding (`DB`), which Nuxt Content uses for its page index.
 
-1. Create a new CF Pages project named `tileserver-marketing` (Direct Upload, not linked to repo)
-2. Add custom domain `tileserver.app` to the project
-3. Add these secrets to GitHub repo settings:
-   - `CLOUDFLARE_API_TOKEN` - API token with "Cloudflare Pages: Edit" permission
-   - `CLOUDFLARE_ACCOUNT_ID` - Your Cloudflare account ID
+**GitHub secrets:**
 
-Deployments are triggered on push to `main` when files in `marketing/` change.
+- `CLOUDFLARE_API_TOKEN`: an API token made from the **Edit Cloudflare Workers** template, as the [Cloudflare guide for GitHub Actions](https://developers.cloudflare.com/workers/ci-cd/external-cicd/github-actions/) tells you. Limit the token to this account and to the `tileserver.app` zone.
+- `CLOUDFLARE_ACCOUNT_ID`: the Cloudflare account ID.
+
+**Demo video:** Workers static assets do not answer `Range` requests, and Safari needs byte ranges to play a video. The video file is in `apps/marketing/public/_videos/`. The middleware `apps/marketing/server/middleware/video-range.ts` serves it at `/videos/<name>` with `206` responses.
 
 ## Releases
 
@@ -614,7 +643,7 @@ This project uses [release-please](https://github.com/googleapis/release-please)
 
 **How it works:**
 1. Commits to `main` with conventional commit messages (`feat:`, `fix:`, etc.) trigger release-please to create/update a **Release PR**
-2. The Release PR contains version bumps in `Cargo.toml`, `apps/client/package.json`, `homebrew/Formula/tileserver-rs.rb`, and changelog updates
+2. The Release PR contains version bumps in `crates/tileserver-rs/Cargo.toml`, `Cargo.lock`, `apps/client/package.json`, `homebrew/Formula/tileserver-rs.rb`, and changelog updates
 3. Merging the Release PR pushes a `vX.Y.Z` tag, which triggers the Linux/macOS binary, Docker image, sample-data, and Homebrew formula workflows
 
 **Version bumping:**

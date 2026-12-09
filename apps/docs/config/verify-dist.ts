@@ -1,4 +1,5 @@
-// Post-build check for the Cloudflare Pages output in dist/.
+// Post-build check for the static assets of the Cloudflare Worker in
+// .output/public/.
 // Fails the build when a page in sitemap.xml was not prerendered or its
 // canonical tag does not match its own URL (no trailing slash).
 // Run: node config/verify-dist.ts (Node strips the types).
@@ -6,7 +7,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 const SITE_URL = 'https://docs.tileserver.app';
-const dist = fileURLToPath(new URL('../dist/', import.meta.url));
+const dist = fileURLToPath(new URL('../.output/public/', import.meta.url));
 const errors: string[] = [];
 
 const sitemapPath = `${dist}sitemap.xml`;
@@ -16,7 +17,7 @@ const sitemap = existsSync(sitemapPath)
 const locs = [...sitemap.matchAll(/<loc>([^<]+)<\/loc>/g)].map(
   (match) => match[1] ?? '',
 );
-if (locs.length === 0) errors.push('dist/sitemap.xml is missing or empty');
+if (locs.length === 0) errors.push('sitemap.xml is missing or empty');
 
 for (const loc of locs) {
   const route = loc.slice(SITE_URL.length);
@@ -25,7 +26,7 @@ for (const loc of locs) {
   }
   const file = route === '/' ? 'index.html' : `${route.slice(1)}.html`;
   if (!existsSync(`${dist}${file}`)) {
-    errors.push(`${loc}: not prerendered (dist/${file} missing)`);
+    errors.push(`${loc}: not prerendered (${file} missing)`);
     continue;
   }
   const html = readFileSync(`${dist}${file}`, 'utf8');
@@ -35,16 +36,15 @@ for (const loc of locs) {
   }
 }
 
-// Without 404.html, Cloudflare Pages serves index.html with status 200 for
-// unknown static paths (soft 404).
+// 404.html must exist: prerenderOptions() in seo.ts asks for it.
 if (!existsSync(`${dist}404.html`)) {
-  errors.push('dist/404.html missing (unknown assets would be soft 404s)');
+  errors.push('404.html missing');
 }
 
 const robotsPath = `${dist}robots.txt`;
 const robots = existsSync(robotsPath) ? readFileSync(robotsPath, 'utf8') : '';
 if (!robots.includes(`Sitemap: ${SITE_URL}/sitemap.xml`)) {
-  errors.push('dist/robots.txt does not reference the sitemap');
+  errors.push('robots.txt does not reference the sitemap');
 }
 
 if (errors.length > 0) {
