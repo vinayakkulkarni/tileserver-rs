@@ -6634,7 +6634,7 @@ dependencies = [
 
 [[package]]
 name = "tileserver-rs"
-version = "2.43.0"
+version = "2.43.1"
 dependencies = [
  "anyhow",
  "arc-swap",
