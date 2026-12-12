@@ -36,7 +36,7 @@ jobs:
             doesn't match the configured pattern. Please ensure the subject
             starts with a lowercase letter, not uppercase.
 
-      - uses: marocchino/sticky-pull-request-comment@v3.0.5
+      - uses: marocchino/sticky-pull-request-comment@v4.0.0
         # Fork PRs get a read-only token; the title check itself still fails them.
         if: always() && (steps.lint_pr_title.outputs.error_message != null) && github.event.pull_request.head.repo.full_name == github.repository
         with:
@@ -58,7 +58,7 @@ jobs:
             - `feat(ui): add Button component`
             - `refactor!: drop Node.js 16 support`
 
-      - uses: marocchino/sticky-pull-request-comment@v3.0.5
+      - uses: marocchino/sticky-pull-request-comment@v4.0.0
         if: steps.lint_pr_title.outputs.error_message == null && github.event.pull_request.head.repo.full_name == github.repository
         with:
           header: pr-title-lint-error
