@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.43.1](https://github.com/vinayakkulkarni/tileserver-rs/compare/v2.43.0...v2.43.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* **deps:** update every dependency to its latest release ([#1783](https://github.com/vinayakkulkarni/tileserver-rs/issues/1783)) ([bc90aba](https://github.com/vinayakkulkarni/tileserver-rs/commit/bc90aba8d5f8e3fbf11c84036d435c1e1bcee69e))
+
 ## [2.43.0](https://github.com/vinayakkulkarni/tileserver-rs/compare/v2.42.0...v2.43.0) (2026-12-08)
 
 
