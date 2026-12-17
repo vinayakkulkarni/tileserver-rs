@@ -127,7 +127,7 @@ catalogs:
     '@types/papaparse': ^5.5.2
     '@types/shpjs': ^3.4.7
     destr: ^2.0.5
-    maplibre-gl-inspect: ^0.0.13
+    maplibre-gl-inspect: ^0.0.14
     papaparse: ^5.7.1
     shpjs: ^6.2.0
     zod: ^4.6.7
