@@ -327,8 +327,8 @@ catalogs:
       specifier: ^6.22.0
       version: 6.22.0
     motion-v:
-      specifier: ^2.14.0
-      version: 2.14.0
+      specifier: ^2.14.1
+      version: 2.14.1
     nuxt:
       specifier: ^4.7.1
       version: 4.7.1
@@ -495,7 +495,7 @@ importers:
         version: 0.0.13(maplibre-gl@6.22.0)
       motion-v:
         specifier: catalog:default
-        version: 2.14.0(@vueuse/core@15.1.0(vue@3.6.0-rc.19(typescript@6.0.3)))(vue@3.6.0-rc.19(typescript@6.0.3))
+        version: 2.14.1(@vueuse/core@15.1.0(vue@3.6.0-rc.19(typescript@6.0.3)))(vue@3.6.0-rc.19(typescript@6.0.3))
       nuxt:
         specifier: catalog:default
         version: 4.7.1(@babel/plugin-syntax-jsx@7.29.17(@babel/core@7.29.19(supports-color@10.2.2)))(@babel/plugin-syntax-typescript@7.29.17(@babel/core@7.29.19(supports-color@10.2.2)))(@oxc-project/types@0.162.0)(@types/node@26.6.12)(@vue/compiler-sfc@3.6.0-rc.19)(acorn@8.19.2)(bare-buffer@3.7.4)(better-sqlite3@13.2.0)(confbox@0.3.2)(db0@0.3.4(better-sqlite3@13.2.0))(dotenv@17.4.2)(esbuild@0.28.2)(eslint@10.17.0(jiti@2.7.0)(supports-color@10.2.2))(giget@3.3.2)(lightningcss@1.33.0)(mlly@1.8.2)(optionator@0.9.4)(oxc-parser@0.154.0)(oxlint@1.97.0)(rolldown@1.4.0)(rollup-plugin-visualizer@7.3.0(rolldown@1.4.0)(rollup@4.70.2))(rollup@4.70.2)(srvx@1.0.10)(supports-color@10.2.2)(terser@5.51.4)(typescript@6.0.3)(vite@8.4.2(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.4)(yaml@2.9.1))(vue-tsc@3.4.1(typescript@6.0.3))(yaml@2.9.1)
@@ -622,7 +622,7 @@ importers:
         version: 2.1.1
       motion-v:
         specifier: catalog:default
-        version: 2.14.0(@vueuse/core@15.1.0(vue@3.6.0-rc.19(typescript@6.0.3)))(vue@3.6.0-rc.19(typescript@6.0.3))
+        version: 2.14.1(@vueuse/core@15.1.0(vue@3.6.0-rc.19(typescript@6.0.3)))(vue@3.6.0-rc.19(typescript@6.0.3))
       nuxt:
         specifier: catalog:default
         version: 4.7.1(@babel/plugin-syntax-jsx@7.29.17(@babel/core@7.29.19(supports-color@10.2.2)))(@babel/plugin-syntax-typescript@7.29.17(@babel/core@7.29.19(supports-color@10.2.2)))(@oxc-project/types@0.162.0)(@types/node@26.6.12)(@vue/compiler-sfc@3.6.0-rc.19)(acorn@8.19.2)(bare-buffer@3.7.4)(better-sqlite3@13.2.0)(confbox@0.3.2)(db0@0.4.2)(dotenv@17.4.2)(esbuild@0.28.2)(eslint@10.17.0(jiti@2.7.0)(supports-color@10.2.2))(giget@3.3.2)(lightningcss@1.33.0)(mlly@1.8.2)(optionator@0.9.4)(oxc-parser@0.154.0)(oxlint@1.97.0)(rolldown@1.4.0)(rollup-plugin-visualizer@7.3.0(rolldown@1.4.0)(rollup@4.70.2))(rollup@4.70.2)(srvx@1.0.10)(supports-color@10.2.2)(terser@5.51.4)(typescript@6.0.3)(vite@8.4.2(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.4)(yaml@2.9.1))(vue-tsc@3.4.1(typescript@6.0.3))(yaml@2.9.1)
@@ -728,7 +728,7 @@ importers:
         version: 2.1.1
       motion-v:
         specifier: catalog:default
-        version: 2.14.0(@vueuse/core@15.1.0(vue@3.6.0-rc.19(typescript@6.0.3)))(vue@3.6.0-rc.19(typescript@6.0.3))
+        version: 2.14.1(@vueuse/core@15.1.0(vue@3.6.0-rc.19(typescript@6.0.3)))(vue@3.6.0-rc.19(typescript@6.0.3))
       nuxt:
         specifier: catalog:default
         version: 4.7.1(@babel/plugin-syntax-jsx@7.29.17(@babel/core@7.29.19(supports-color@10.2.2)))(@babel/plugin-syntax-typescript@7.29.17(@babel/core@7.29.19(supports-color@10.2.2)))(@oxc-project/types@0.162.0)(@types/node@26.6.12)(@vue/compiler-sfc@3.6.0-rc.19)(acorn@8.19.2)(bare-buffer@3.7.4)(better-sqlite3@13.2.0)(confbox@0.3.2)(db0@0.4.2)(dotenv@17.4.2)(esbuild@0.28.2)(eslint@10.17.0(jiti@2.7.0)(supports-color@10.2.2))(giget@3.3.2)(lightningcss@1.33.0)(mlly@1.8.2)(optionator@0.9.4)(oxc-parser@0.154.0)(oxlint@1.97.0)(rolldown@1.4.0)(rollup-plugin-visualizer@7.3.0(rolldown@1.4.0)(rollup@4.70.2))(rollup@4.70.2)(srvx@1.0.10)(supports-color@10.2.2)(terser@5.51.4)(typescript@6.0.3)(vite@8.4.2(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.4)(yaml@2.9.1))(vue-tsc@3.4.1(typescript@6.0.3))(yaml@2.9.1)
@@ -5851,8 +5851,8 @@ packages:
   motion-utils@15.0.0:
     resolution: {integrity: sha512-n1UOgSR8ec3XouH9/QG9JCPYgnzzETEAYtbb1CzMHgm2n2hz+udAY30PzyecDOsSBd8Mh7ZdOq3VwyqQieAnFg==}
 
-  motion-v@2.14.0:
-    resolution: {integrity: sha512-G+5c7+g5Zc0KG+i+iwcQ3fKh3QJNzENOO9eUGF2ipEk3l5dfhjrQwcAI7V0P2Krj1EaGigjLsirkxO6wLZc/rA==}
+  motion-v@2.14.1:
+    resolution: {integrity: sha512-qyVHvqCLvKJLD1cu4HI1vGH1zdXXJFbHNt2vb6GxTBAJ3Ejg9z1ENaXRHQuVlkQcfqJuwgy3NsbrC02AjSdwmA==}
     peerDependencies:
       '@vueuse/core': '>=10.0.0'
       vue: 3.6.0-rc.19
@@ -13520,7 +13520,7 @@ snapshots:
 
   motion-utils@15.0.0: {}
 
-  motion-v@2.14.0(@vueuse/core@15.1.0(vue@3.6.0-rc.19(typescript@6.0.3)))(vue@3.6.0-rc.19(typescript@6.0.3)):
+  motion-v@2.14.1(@vueuse/core@15.1.0(vue@3.6.0-rc.19(typescript@6.0.3)))(vue@3.6.0-rc.19(typescript@6.0.3)):
     dependencies:
       '@vueuse/core': 15.1.0(vue@3.6.0-rc.19(typescript@6.0.3))
       framer-motion: 15.0.2
