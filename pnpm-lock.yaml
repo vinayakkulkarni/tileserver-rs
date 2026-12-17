@@ -227,8 +227,8 @@ catalogs:
       specifier: ^7946.0.16
       version: 7946.0.16
     '@types/papaparse':
-      specifier: ^5.5.2
-      version: 5.5.2
+      specifier: ^5.5.3
+      version: 5.5.3
     '@types/shpjs':
       specifier: ^3.4.7
       version: 3.4.7
@@ -544,7 +544,7 @@ importers:
         version: 26.6.12
       '@types/papaparse':
         specifier: catalog:client
-        version: 5.5.2
+        version: 5.5.3
       '@types/shpjs':
         specifier: catalog:client
         version: 3.4.7
@@ -3394,8 +3394,8 @@ packages:
   '@types/node@26.6.12':
     resolution: {integrity: sha512-h66s0eBOU3ft10iH445vz5xkINr7pxStqYUwrKDsTPlSFX8cpr95NvPL7//EXRZSWHAS5lhQMp+sRWO5a3teXg==}
 
-  '@types/papaparse@5.5.2':
-    resolution: {integrity: sha512-gFnFp/JMzLHCwRf7tQHrNnfhN4eYBVYYI897CGX4MY1tzY9l2aLkVyx2IlKZ/SAqDbB3I1AOZW5gTMGGsqWliA==}
+  '@types/papaparse@5.5.3':
+    resolution: {integrity: sha512-sIPjMQNgLRk4ZaZHRDv89N9h3017DEVqSLqwjbkvh5Jdv+hgotdaT2U/wRSDbNCqWKOFm8pPWYPBJe3UaxV2mQ==}
 
   '@types/parse-path@7.0.3':
     resolution: {integrity: sha512-LriObC2+KYZD3FzCrgWGv/qufdUy4eXrxcLgQMfYXgPbLIecKIsVBaQgUPmxSSLcjmYbDTQbMgr6qr6l/eb7Bg==}
@@ -10664,7 +10664,7 @@ snapshots:
     dependencies:
       undici-types: 8.9.0
 
-  '@types/papaparse@5.5.2':
+  '@types/papaparse@5.5.3':
     dependencies:
       '@types/node': 26.6.12
 
