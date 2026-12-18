@@ -104,7 +104,7 @@ catalogs:
     # typescript-eslint cannot run on it. Revisit when vue-tsc lands TS 7
     # support (https://github.com/vuejs/language-tools/releases).
     typescript: ^6.0.3
-    vite: ^8.4.2
+    vite: ^8.4.3
     vitest: ^5.1.2
     # Exact pin: a caret on a prerelease lets pnpm resolve a second Vue copy.
     # The overrides below force every package onto this one release.
