@@ -66,8 +66,8 @@ jobs:
       contents: read
       pull-requests: write
       security-events: write
+      id-token: write
     uses: ./.github/workflows/doctor.yml
-    secrets: inherit
 
   ci-rust:
     name: 'CI (Rust)'

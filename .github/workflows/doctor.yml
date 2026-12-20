@@ -2,13 +2,11 @@ name: 'Doctor'
 
 on:
   workflow_call:
-    secrets:
-      DOCTOR_API_KEY:
-        description: 'API key for pushing scores to app.the-doctor.report'
-        required: false
 
 permissions:
   contents: read
+  # GitHub OIDC token → keyless push to the-doctor.report (GitHub App preflight)
+  id-token: write
   pull-requests: write
   # Required by the SARIF upload step below (Code Scanning).
   security-events: write
@@ -53,7 +51,7 @@ jobs:
           preset: recommended
           threshold: ${{ vars.DOCTOR_THRESHOLD || '0' }}
           fail-on: error
-          api-key: ${{ secrets.DOCTOR_API_KEY }}
+          push: auto
           project: ${{ github.repository }}
           # Gate on what THIS pull request introduces. `changed` compares the
           # head with its base (doctor-action 2.2 + nuxt-doctor 1.9) and reports
