@@ -337,10 +337,14 @@ ttl_seconds = 3600
 # pool_wait_timeout_ms = 30000    # Timeout waiting for connection from pool
 # pool_create_timeout_ms = 10000  # Timeout creating new connection
 # pool_recycle_timeout_ms = 5000  # Timeout recycling connection
-# # SSL certificate paths (optional)
+# # TLS: add ?sslmode=... to connection_string. Values: disable, prefer
+# # (default), require, verify-ca, verify-full. Use verify-full for a database
+# # on another machine.
+# # CA that signed the server certificate (default: the system's trusted roots)
+# # ssl_root_cert = "/path/to/ca.crt"
+# # Client certificate and key for mTLS (set both)
 # # ssl_cert = "/path/to/client.crt"
 # # ssl_key = "/path/to/client.key"
-# # ssl_root_cert = "/path/to/ca.crt"
 #
 # # Tile cache configuration (optional, disabled if omitted)
 # # Caches rendered tiles in memory using LRU with byte-size weighting

@@ -1662,7 +1662,9 @@ impl ColorMapConfig {
 #[cfg(feature = "postgres")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PostgresConfig {
-    /// Database connection string (e.g., "postgresql://user:pass@host:5432/db")
+    /// Database connection string (e.g., "postgresql://user:pass@host:5432/db").
+    /// `?sslmode=` takes disable, prefer (default), require, verify-ca or
+    /// verify-full, with the meaning they have in libpq.
     pub connection_string: String,
     /// Maximum number of connections in the pool (default: 20)
     #[serde(default = "default_pool_size")]
@@ -1679,11 +1681,13 @@ pub struct PostgresConfig {
     /// Pre-warm all connections at startup (default: true)
     #[serde(default = "default_pool_pre_warm")]
     pub pool_pre_warm: bool,
-    /// SSL certificate file path (optional, same as PGSSLCERT)
+    /// Client certificate for mTLS, PEM (optional, same as PGSSLCERT).
+    /// Set it together with `ssl_key`.
     pub ssl_cert: Option<PathBuf>,
-    /// SSL key file path (optional, same as PGSSLKEY)
+    /// Private key of `ssl_cert`, PEM (optional, same as PGSSLKEY)
     pub ssl_key: Option<PathBuf>,
-    /// SSL root certificate file path (optional, same as PGSSLROOTCERT)
+    /// CA that signed the server certificate, PEM (optional, same as
+    /// PGSSLROOTCERT). Default: the operating system's trusted roots.
     pub ssl_root_cert: Option<PathBuf>,
     /// Function sources to publish
     #[serde(default)]
