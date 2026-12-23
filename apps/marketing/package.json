@@ -32,13 +32,15 @@
     "class-variance-authority": "catalog:default",
     "clsx": "catalog:default",
     "motion-v": "catalog:default",
+    "nitro": "catalog:default",
     "nuxt": "catalog:default",
     "ogl": "catalog:marketing",
     "reka-ui": "catalog:default",
     "tailwind-merge": "catalog:default",
     "tailwindcss-animate": "catalog:default",
     "tw-animate-css": "catalog:default",
-    "vue": "catalog:default"
+    "vue": "catalog:default",
+    "vue-router": "catalog:default"
   },
   "devDependencies": {
     "@iconify-json/simple-icons": "catalog:default",

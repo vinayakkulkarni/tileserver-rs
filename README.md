@@ -67,7 +67,7 @@ Numbers are from the October 2026 quiet-host benchmarks, including the rows wher
 
 - **Backend**: Rust 1.98+, Axum 0.8, Tokio
 - **Native Rendering**: MapLibre Native (C++) via FFI bindings
-- **Frontend**: Nuxt 4, Vue 3.6, Tailwind CSS v4, shadcn-vue
+- **Frontend**: Nuxt 5, Vue 3.6, Tailwind CSS v4, shadcn-vue
 - **Tooling**: pnpm workspaces, Docker multi-stage builds
 
 ## Table of Contents
@@ -525,7 +525,7 @@ cargo build --release --no-default-features --features mlt
 ```
 tileserver-rs/
 ├── apps/
-│   ├── client/              # Nuxt 4 frontend (embedded in binary)
+│   ├── client/              # Nuxt 5 frontend (embedded in binary)
 │   ├── docs/                # Documentation site (docs.tileserver.app)
 │   └── marketing/           # Landing page (tileserver.app)
 ├── benchmarks/              # Load-test harness vs titiler/martin/tileserver-gl

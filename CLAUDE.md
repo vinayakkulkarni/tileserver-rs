@@ -32,7 +32,7 @@ The frontend uses **vue-best-practices**, **nuxt-best-practices**, and **nuxt-se
 
 ## Project Overview
 
-**tileserver-rs** is a high-performance vector tile server built in Rust with a Nuxt 4 frontend. It serves vector tiles from PMTiles and MBTiles sources with native MapLibre rendering for raster tile generation.
+**tileserver-rs** is a high-performance vector tile server built in Rust with a Nuxt 5 frontend. It serves vector tiles from PMTiles and MBTiles sources with native MapLibre rendering for raster tile generation.
 
 ### Key Capabilities
 - PMTiles and MBTiles tile serving from local files
@@ -61,8 +61,8 @@ The frontend uses **vue-best-practices**, **nuxt-best-practices**, and **nuxt-se
 - **mlt-core** - MLT tile parsing and decoding (optional, `mlt` feature)
 - **prost** - Protobuf encoding of MVT tiles for the GeoParquet and DuckDB sources (optional, `geoparquet` and `duckdb` features)
 
-### Frontend (Nuxt 4)
-- **Nuxt 4** (v4.7) - Vue 3.6 framework with `app/` directory structure
+### Frontend (Nuxt 5)
+- **Nuxt 5** (5.0.0-alpha.0) - Vue 3.6 framework with `app/` directory structure
 - **Tailwind CSS v4** - Utility-first styling with `@tailwindcss/vite`
 - **shadcn-vue** - UI components (configured at `app/components/ui/`)
 - **MapLibre GL JS v6** - Map rendering
@@ -371,7 +371,7 @@ await uploadMutation.mutateAsync(file);
 # pnpm-workspace.yaml — versions defined HERE
 catalogs:
   default:
-    nuxt: ^4.7.1
+    nuxt: 5.0.0-alpha.0
   client:
     zod: ^4.6.7
 ```
@@ -406,7 +406,7 @@ catalogs:
 2. Reference it as `"catalog:client"` (or `"catalog:default"`) in the workspace package
 3. Run `pnpm install` to verify resolution
 
-**Prerelease versions:** pin them exactly (`vue: 3.6.0-rc.18`, no caret). A caret on a prerelease installs a second copy of the package.
+**Prerelease versions:** pin them exactly (`vue: 3.6.0-rc.20`, no caret). A caret on a prerelease installs a second copy of the package.
 
 ### 🚨 Rule #14: NEVER Create Barrel Exports in Auto-Imported Directories
 
@@ -791,8 +791,8 @@ If your A2-derived page would fail any of these, REBUILD before declaring done:
 ```
 tileserver-rs/
 ├── apps/
-│   ├── client/                        # Nuxt 4 frontend
-│   │   ├── app/                       # Nuxt 4 app directory
+│   ├── client/                        # Nuxt 5 frontend
+│   │   ├── app/                       # Nuxt 5 app directory
 │   │   │   ├── app.vue                # Root component
 │   │   │   ├── pages/                 # File-based routing
 │   │   │   │   ├── index.vue          # Home page (styles + data listing)
@@ -819,13 +819,13 @@ tileserver-rs/
 │   │   ├── nuxt.config.ts             # Nuxt configuration
 │   │   └── package.json               # @tileserver-rs/client
 │   │
-│   ├── docs/                          # Documentation site (Nuxt 4 + @nuxt/content)
+│   ├── docs/                          # Documentation site (Nuxt 5 + @nuxt/content)
 │   │   ├── content/                   # Markdown documentation files
 │   │   ├── nuxt.config.ts             # Nuxt configuration + Cloudflare Worker settings
 │   │   └── package.json               # @tileserver-rs/docs (workspace package)
 │   │
 │   └── marketing/                     # Marketing landing page
-│       ├── app/                       # Nuxt 4 app directory
+│       ├── app/                       # Nuxt 5 app directory
 │       ├── server/                    # Byte-range middleware for the demo video
 │       ├── nuxt.config.ts             # Nuxt configuration + Cloudflare Worker settings
 │       └── package.json               # @tileserver-rs/marketing (workspace package)
@@ -882,6 +882,7 @@ tileserver-rs/
 `apps/docs` (docs.tileserver.app) and `apps/marketing` (tileserver.app) are Cloudflare Workers with static assets. Cloudflare Pages is not used.
 
 - **Preset:** Nitro `cloudflare_module`. The build writes `.output/server/wrangler.json`.
+- **Nitro version:** the client and marketing apps use Nitro 3 (`nitro`). The docs app uses Nitro 2 (`server.builder: '@nuxt/nitropack-server'`), because `@nuxt/content` 3 needs h3 v1. On Nitro 3 its database check hangs when a cold Worker gets several requests.
 - **Worker settings:** `nitro.cloudflare.wrangler` in each `nuxt.config.ts` (name, custom domain, bindings). Do NOT add a `wrangler.json` file to the repository.
 - **Deploy:** `.github/workflows/deploy-docs.yml` and `deploy-marketing.yml` run `wrangler deploy --config .output/server/wrangler.json` on a push to `main`.
 - **Headers:** Workers static assets send no security or CORS headers by default. The `/**` route rule in each `nuxt.config.ts` sets them. Nitro writes the route rules to `.output/public/_headers`.

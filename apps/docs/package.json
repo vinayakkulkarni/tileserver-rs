@@ -22,6 +22,7 @@
     "@nuxt/content": "catalog:docs",
     "@nuxt/fonts": "catalog:default",
     "@nuxt/icon": "catalog:default",
+    "@nuxt/nitropack-server": "catalog:docs",
     "@nuxt/scripts": "catalog:default",
     "@nuxtjs/color-mode": "catalog:default",
     "@openpanel/nuxt": "catalog:default",
@@ -30,14 +31,17 @@
     "better-sqlite3": "catalog:docs",
     "class-variance-authority": "catalog:default",
     "clsx": "catalog:default",
+    "h3": "catalog:docs",
     "motion-v": "catalog:default",
+    "nitropack": "catalog:docs",
     "nuxt": "catalog:default",
     "ogl": "catalog:marketing",
     "reka-ui": "catalog:default",
     "tailwind-merge": "catalog:default",
     "tailwindcss-animate": "catalog:default",
     "tw-animate-css": "catalog:default",
-    "vue": "catalog:default"
+    "vue": "catalog:default",
+    "vue-router": "catalog:default"
   },
   "devDependencies": {
     "@iconify-json/simple-icons": "catalog:default",

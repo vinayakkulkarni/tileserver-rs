@@ -168,9 +168,6 @@ jobs:
       - name: Load PostGIS fixtures
         run: .github/scripts/load-postgis-fixtures.sh
 
-      - name: Start PostGIS with TLS
-        run: .github/scripts/start-postgis-tls.sh
-
       # ubuntu-latest ships with ~14GB free on /. The bundled libduckdb-sys +
       # GDAL + mbgl-sys C++ build under cargo --all-features (libduckdb alone
       # produces ~6GB of object files before archiving) exceeds that. Clearing
@@ -259,6 +256,11 @@ jobs:
           shared-key: rust-ci
           # Don't cache build targets (saves ~2GB)
           cache-targets: false
+
+      # Keep this after the cache step: rust-cache cleans target/ when it restores
+      # an older cache, and the script writes the test certificates there.
+      - name: Start PostGIS with TLS
+        run: .github/scripts/start-postgis-tls.sh
 
       # Runs the full --all-features test suite under llvm instrumentation, so
       # the gating test run and the LCOV that feeds cargo-crap come from ONE

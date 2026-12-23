@@ -1,6 +1,6 @@
 import tailwindcss from '@tailwindcss/vite';
-import { contentRoutes } from './config/content-routes';
-import { LEGACY_REDIRECTS, pageRoutes, prerenderOptions } from './config/seo';
+import { contentRoutes } from './config/content-routes.ts';
+import { LEGACY_REDIRECTS, pageRoutes, prerenderOptions } from './config/seo.ts';
 
 const routes = pageRoutes(contentRoutes());
 
@@ -137,10 +137,6 @@ export default defineNuxtConfig({
     ),
   },
 
-  future: {
-    compatibilityVersion: 4,
-  },
-
   compatibilityDate: '2025-07-18',
 
   nitro: {
@@ -170,13 +166,6 @@ export default defineNuxtConfig({
       },
     },
     prerender: prerenderOptions(routes),
-    rollupConfig: {
-      output: {
-        generatedCode: {
-          constBindings: true,
-        },
-      },
-    },
     replace: {
       'process.stdout': 'undefined',
     },
@@ -239,6 +228,10 @@ export default defineNuxtConfig({
     trackAttributes: true,
     disabled: true,
   },
+
+  // Nuxt 5 builds with Nitro 3 by default. @nuxt/content 3 needs h3 v1, and on
+  // Nitro 3 its database check hangs when a cold Worker gets several requests.
+  server: { builder: '@nuxt/nitropack-server' },
 
   shadcn: {
     prefix: '',

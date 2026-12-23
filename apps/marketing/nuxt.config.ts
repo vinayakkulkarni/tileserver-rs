@@ -184,12 +184,7 @@ export default defineNuxtConfig({
     ],
   },
 
-  future: {
-    compatibilityVersion: 4,
-  },
-
   experimental: {
-    typedPages: true,
     viewTransition: true,
   },
 

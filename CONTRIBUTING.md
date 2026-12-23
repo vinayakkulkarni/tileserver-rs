@@ -330,7 +330,7 @@ Each release produces:
 ```
 tileserver-rs/
 ├── apps/
-│   ├── client/                  # Nuxt 4 frontend (embedded in binary)
+│   ├── client/                  # Nuxt 5 frontend (embedded in binary)
 │   ├── docs/                    # Documentation site (docus v3)
 │   └── marketing/               # Landing page
 │
