@@ -139,10 +139,6 @@ export default defineNuxtConfig({
 
   compatibilityDate: '2025-07-18',
 
-  // Nuxt 5 builds with Nitro 3 by default. @nuxt/content 3 needs h3 v1, and on
-  // Nitro 3 its database check hangs when a cold Worker gets several requests.
-  server: { builder: '@nuxt/nitropack-server' },
-
   nitro: {
     preset: 'cloudflare_module',
     cloudflare: {
@@ -232,6 +228,10 @@ export default defineNuxtConfig({
     trackAttributes: true,
     disabled: true,
   },
+
+  // Nuxt 5 builds with Nitro 3 by default. @nuxt/content 3 needs h3 v1, and on
+  // Nitro 3 its database check hangs when a cold Worker gets several requests.
+  server: { builder: '@nuxt/nitropack-server' },
 
   shadcn: {
     prefix: '',
