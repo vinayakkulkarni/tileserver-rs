@@ -1973,9 +1973,9 @@ dependencies = [
 
 [[package]]
 name = "exmex"
-version = "0.21.0"
+version = "0.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e9a53dccfc387af263e69c1eb53d13a4e9b26a7134ffdd38398a208374cbf851"
+checksum = "c5a3475eccf4999175bae05bf9dfe35fd84a7edb10bc152e3624c7540d1603d5"
 dependencies = [
  "regex",
  "smallvec",
