@@ -81,6 +81,9 @@ exmex            = { workspace = true, optional = true }
 # PostgreSQL support (optional)
 deadpool-postgres = { workspace = true, optional = true }
 tokio-postgres   = { workspace = true, optional = true }
+tokio-postgres-rustls = { workspace = true, optional = true }
+rustls           = { workspace = true, optional = true }
+rustls-native-certs = { workspace = true, optional = true }
 semver           = { workspace = true, optional = true }
 moka             = { workspace = true }
 cql2             = { workspace = true, optional = true }
@@ -126,7 +129,7 @@ subtle           = { workspace = true, optional = true }
 [features]
 default = ["postgres", "raster", "mlt", "cloud", "stac", "dem", "cel"]
 frontend = ["rust-embed"]
-postgres = ["deadpool-postgres", "tokio-postgres", "semver", "dep:cql2"]
+postgres = ["deadpool-postgres", "tokio-postgres", "dep:tokio-postgres-rustls", "dep:rustls", "dep:rustls-native-certs", "semver", "dep:cql2"]
 postgres-integration = ["postgres"]
 raster = ["gdal", "dep:gdal-sys", "dep:ndarray", "dep:exmex"]
 cloud = ["object_store", "url", "pmtiles/object-store"]
@@ -163,6 +166,7 @@ mcp = [
 mcp-persistence = ["mcp"]
 
 [dev-dependencies]
+rcgen            = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
 tower            = { workspace = true }
 axum-test        = { workspace = true, features = ["ws"] }
 tempfile         = { workspace = true }
