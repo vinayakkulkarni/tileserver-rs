@@ -1,3 +1,4 @@
+import { defineHandler, sendRedirect } from 'nuxt/server';
 import type { AssetFetcher } from '../types/byte-range';
 import { resolveByteRange } from '../utils/byte-range';
 
@@ -9,23 +10,23 @@ import { resolveByteRange } from '../utils/byte-range';
 // https://developers.cloudflare.com/workers/static-assets/billing-and-limitations/#range-requests
 const VIDEO_PATH = /^\/videos\/([\w.-]+)$/;
 
-export default defineEventHandler(async (event) => {
-  const name = VIDEO_PATH.exec(getRequestURL(event).pathname)?.[1];
+export default defineHandler(async (event) => {
+  const name = VIDEO_PATH.exec(event.url.pathname)?.[1];
   if (!name) return;
-  if (event.method !== 'GET' && event.method !== 'HEAD') return;
+  const { method, headers: requestHeaders, runtime } = event.req;
+  if (method !== 'GET' && method !== 'HEAD') return;
 
   // `nuxt dev` has no assets binding. Its static server supports ranges.
-  const assets: AssetFetcher | undefined =
-    event.context.cloudflare?.env?.ASSETS;
+  const assets: AssetFetcher | undefined = runtime?.cloudflare?.env?.ASSETS;
   if (!assets) return sendRedirect(event, `/_videos/${name}`);
 
   const conditional = new Headers();
   for (const header of ['if-none-match', 'if-modified-since']) {
-    const value = getRequestHeader(event, header);
+    const value = requestHeaders.get(header);
     if (value) conditional.set(header, value);
   }
   const asset = await assets.fetch(
-    new Request(new URL(`/_videos/${name}`, getRequestURL(event)), {
+    new Request(new URL(`/_videos/${name}`, event.url), {
       headers: conditional,
     }),
   );
@@ -37,12 +38,12 @@ export default defineEventHandler(async (event) => {
   // The /videos/** route rule in nuxt.config.ts sets the cache header.
   headers.delete('cache-control');
   if (asset.status === 304) return new Response(null, { status: 304, headers });
-  const noBody = event.method === 'HEAD';
+  const noBody = method === 'HEAD';
 
-  const rangeHeader = getRequestHeader(event, 'range');
+  const rangeHeader = requestHeaders.get('range');
   // A stale If-Range validator means the client has parts of an old file.
-  const ifRange = getRequestHeader(event, 'if-range');
-  const stale = ifRange !== undefined && ifRange !== asset.headers.get('etag');
+  const ifRange = requestHeaders.get('if-range');
+  const stale = ifRange !== null && ifRange !== asset.headers.get('etag');
   if (!rangeHeader || stale) {
     return new Response(noBody ? null : asset.body, { status: 200, headers });
   }

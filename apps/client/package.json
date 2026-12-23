@@ -45,6 +45,7 @@
     "maplibre-gl": "catalog:default",
     "maplibre-gl-inspect": "catalog:client",
     "motion-v": "catalog:default",
+    "nitro": "catalog:default",
     "nuxt": "catalog:default",
     "papaparse": "catalog:client",
     "reka-ui": "catalog:default",
@@ -53,6 +54,7 @@
     "tailwindcss-animate": "catalog:default",
     "tw-animate-css": "catalog:default",
     "vue": "catalog:default",
+    "vue-router": "catalog:default",
     "zod": "catalog:client"
   },
   "devDependencies": {

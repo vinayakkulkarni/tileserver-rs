@@ -1,6 +1,6 @@
 import { readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { contentFileToRoute } from './seo';
+import { contentFileToRoute } from './seo.ts';
 
 export const CONTENT_DIR = fileURLToPath(
   new URL('../content', import.meta.url),

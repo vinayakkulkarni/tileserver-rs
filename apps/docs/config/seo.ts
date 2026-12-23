@@ -45,7 +45,13 @@ export function prerenderOptions(routes: readonly string[]) {
     routes: [...routes, '/sitemap.xml', '/404.html'],
     // Legacy URLs are real 301s from the route rules in nuxt.config.ts, not
     // meta-refresh HTML pages.
-    ignore: Object.keys(LEGACY_REDIRECTS),
+    //
+    // The Worker serves Nuxt Content's database dump at runtime, from its
+    // static assets. The prerenderer has no static assets and gets a 404.
+    ignore: [
+      ...Object.keys(LEGACY_REDIRECTS),
+      '/__nuxt_content/content/sql_dump.txt',
+    ],
     crawlLinks: true,
     autoSubfolderIndex: false,
     failOnError: true,
