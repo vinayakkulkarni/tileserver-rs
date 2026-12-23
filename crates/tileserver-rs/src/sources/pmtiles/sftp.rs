@@ -551,6 +551,22 @@ struct SftpHandler {
     verification_error: Arc<Mutex<Option<TileServerError>>>,
 }
 
+/// SSH client settings: the russh defaults plus the large Diffie-Hellman groups.
+///
+/// russh 0.67 no longer offers groups 15 to 18 because they cost more CPU. Some
+/// hardened servers accept nothing smaller, so they stay available. They come
+/// last, so a server that supports a faster method uses that one.
+fn client_config() -> client::Config {
+    let mut config = client::Config::default();
+    config.preferred.kex.to_mut().extend([
+        russh::kex::DH_G16_SHA512,
+        russh::kex::DH_G15_SHA512,
+        russh::kex::DH_G17_SHA512,
+        russh::kex::DH_G18_SHA512,
+    ]);
+    config
+}
+
 impl client::Handler for SftpHandler {
     type Error = russh::Error;
 
@@ -721,7 +737,7 @@ impl SftpBackend {
         handler: SftpHandler,
         verification_error: &Arc<Mutex<Option<TileServerError>>>,
     ) -> Result<Handle<SftpHandler>> {
-        let config = Arc::new(client::Config::default());
+        let config = Arc::new(client_config());
         let mut handle = client::connect(config, (self.loc.host.as_str(), self.loc.port), handler)
             .await
             .map_err(|e| {
@@ -1819,10 +1835,9 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/tests/sftp/fixtures/ssh_host_ed25519_key"
         );
-        let config = Arc::new(russh::server::Config {
-            keys: vec![load_secret_key(key_path, None).unwrap()],
-            ..Default::default()
-        });
+        let mut config = russh::server::Config::default();
+        config.keys = vec![load_secret_key(key_path, None).unwrap()];
+        let config = Arc::new(config);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
@@ -2219,10 +2234,11 @@ mod tests {
     /// russh 0.66 put most algorithms behind crate features. We build it
     /// with `default-features = false`, so a missing feature removes an
     /// algorithm with no compile error. A server that allows only AES-GCM,
-    /// or that has only an ECDSA host key, must still connect.
+    /// or that has only an ECDSA host key, must still connect. russh 0.67
+    /// dropped the large Diffie-Hellman groups; `client_config` restores them.
     #[test]
     fn ssh_build_offers_the_common_algorithms() {
-        let preferred = russh::Preferred::DEFAULT;
+        let preferred = client_config().preferred;
         let ciphers: Vec<&str> = preferred.cipher.iter().map(AsRef::as_ref).collect();
         let kex: Vec<&str> = preferred.kex.iter().map(AsRef::as_ref).collect();
         let keys: Vec<String> = preferred.key.iter().map(ToString::to_string).collect();
@@ -2242,7 +2258,10 @@ mod tests {
             "curve25519-sha256",
             "mlkem768x25519-sha256",
             "diffie-hellman-group14-sha256",
+            "diffie-hellman-group15-sha512",
             "diffie-hellman-group16-sha512",
+            "diffie-hellman-group17-sha512",
+            "diffie-hellman-group18-sha512",
         ] {
             assert!(kex.contains(&name), "key exchange {name} missing: {kex:?}");
         }
