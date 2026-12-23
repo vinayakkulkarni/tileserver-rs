@@ -26,11 +26,11 @@ axum             = { version = "0.8.9", features = ["multipart", "ws"] }
 tower-http       = { version = "0.7.1", features = ["fs", "cors", "compression-gzip", "compression-br", "trace", "set-header", "normalize-path"] }
 
 # Async runtime
-tokio            = { version = "1.54.1", features = ["full"] }
+tokio            = { version = "1.55.0", features = ["full"] }
 futures          = "0.3.34"
 
 # Serialization
-serde            = { version = "1.0.229", features = ["derive"] }
+serde            = { version = "1.0.230", features = ["derive"] }
 serde_json       = "1.0.157"
 serde_yaml_ng    = "0.10.0"
 toml             = "1.2.3"
@@ -39,21 +39,21 @@ toml             = "1.2.3"
 regex            = "1.13.2"
 
 # Error handling
-thiserror        = "2.0.21"
+thiserror        = "2.0.24"
 anyhow           = "1.0.105"
 
 # CLI
 clap             = { version = "4.6.10", features = ["derive", "env"] }
 
 # Logging / tracing
-tracing          = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+tracing          = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 
 # Tile formats
 pmtiles          = { version = "0.28.1", default-features = false, features = ["http-async", "file-async-tokio", "tilejson", "brotli", "zstd"] }
 
 # Cloud object storage (optional)
-object_store     = { version = "0.14.2", default-features = false, features = ["aws", "azure", "gcp"] }
+object_store     = { version = "0.14.3", default-features = false, features = ["aws", "azure", "gcp"] }
 
 # SFTP support (optional, `sftp` feature). russh 0.61 bundles SSH key parsing
 # under `russh::keys` (the standalone russh-keys crate is deprecated/merged),
@@ -65,7 +65,7 @@ object_store     = { version = "0.14.2", default-features = false, features = ["
 # below names every algorithm that russh 0.65 always compiled in. RSA keys
 # (`key-rsa`) were off before and stay off. The test
 # `ssh_build_offers_the_common_algorithms` fails if one goes missing.
-russh            = { version = "0.66.1", default-features = false, features = [
+russh            = { version = "0.67.1", default-features = false, features = [
     "ring",
     "cipher-aes-cbc",
     "cipher-aes-ctr",
@@ -80,8 +80,8 @@ russh            = { version = "0.66.1", default-features = false, features = [
 russh-sftp       = { version = "4.0.0", default-features = false }
 geozero          = { version = "0.15.1", features = ["with-mvt", "with-geojson"] }
 flate2           = "1.1.11"
-brotli           = "9.1.5"
-zstd             = "0.14.5"
+brotli           = "9.1.6"
+zstd             = "0.14.6"
 prost            = "0.14.6"
 # CEL (Common Expression Language) per-feature vector tile filtering. Default
 # features off: only `regex` (for `matches()`); chrono and encoders are not needed.
@@ -90,11 +90,10 @@ cel              = { version = "0.16.1", default-features = false, features = ["
 # MLT support — unblocked May 8 2026 by cql2 0.5.6 (geo 0.31 → 0.33). 0.9.1
 # renamed `TileLayer01` → `TileLayer`; transcode.rs callsites updated.
 #
-# Held at 0.22.x: mlt-core 0.23+ needs `earcut ^0.4.10`, but cql2 0.6.1 uses
-# geo 0.33 with default features, and geo 0.33 pins `earcut = "=0.4.5"`.
-# Cargo cannot pick one earcut for both. The fix is upstream: cql2 must move
-# to geo 0.34 (earcut ^0.4.11). Bump mlt-core as soon as a cql2 release does.
-mlt-core         = { version = "0.22.2" }
+# mlt-core 0.26+ needs geo 0.34 and earcut 0.4.10+. cql2 0.6.1 still uses geo
+# 0.33, and geo 0.33.1 pins `earcut = "=0.4.5"`, so Cargo.lock holds cql2's copy
+# at geo 0.33.0, which has no pin. Remove this note once cql2 moves to geo 0.34.
+mlt-core         = { version = "0.30.0" }
 
 # MBTiles / SQLite
 #
@@ -106,7 +105,7 @@ mlt-core         = { version = "0.22.2" }
 # always present on macOS (/usr/lib/libsqlite3.dylib), Linux distros ship
 # libsqlite3-dev in default repos, and CI/Docker installs it explicitly.
 # Windows is handled separately via the `bundled-windows` feature.
-rusqlite         = { version = "0.43.0", features = ["bundled-windows"] }
+rusqlite         = { version = "0.44.0", features = ["bundled-windows"] }
 
 # HTTP client
 reqwest          = { version = "0.13.5", default-features = false, features = ["rustls", "json", "stream"] }
@@ -118,13 +117,13 @@ sha2             = "0.11.3"
 # `ConstantTimeEq` for bearer/PKCE comparisons without a sneaky version
 # drift between our direct use and rsa's transitive pin).
 subtle           = "2.6.1"
-uuid             = { version = "1.29.3", features = ["v4"] }
+uuid             = { version = "1.30.0", features = ["v4"] }
 
 # Binary formats / data
 bytes            = "1.12.2"
 image            = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 ndarray          = { version = "0.17.2", features = ["rayon"] }
-exmex            = "0.21.0"
+exmex            = "0.22.0"
 
 # Concurrency
 arc-swap         = "1.9.5"
@@ -143,7 +142,7 @@ rust-embed       = { version = "8.14.0", features = ["axum"] }
 
 # OpenAPI / Scalar API Reference
 utoipa           = { version = "6.0.0", features = ["axum_extras"] }
-scalar_api_reference = { version = "0.2.36", features = ["axum"] }
+scalar_api_reference = { version = "0.2.41", features = ["axum"] }
 
 # OpenTelemetry — full 0.33 family, paired with `tracing-opentelemetry` 0.34
 # (the release line built against `opentelemetry ^0.33`).
@@ -168,7 +167,7 @@ gdal             = { version = "0.19.0", features = ["bindgen"] }
 # bilinear, so the configured resampling needs the raw call (issue #1599).
 # Same crate `gdal` already depends on; the `[patch]` below pins both.
 gdal-sys         = "0.12.0"
-stac             = { version = "0.17.7", default-features = false }
+stac             = { version = "0.17.8", default-features = false }
 
 # PostgreSQL (optional)
 deadpool-postgres = "0.15.0"
@@ -191,12 +190,12 @@ arrow-schema     = "60.2.0"
 duckdb           = { version = "1.20001.0", features = ["bundled"] }
 
 # FFI
-libc             = "0.2.191"
-cc               = "1.13.0"
+libc             = "0.2.192"
+cc               = "1.15.0"
 
 # Prebuilt download (build-dependencies for mbgl-sys prebuilt feature)
 ureq             = { version = "3.6.0", default-features = false, features = ["rustls"] }
-tar              = "0.4.46"
+tar              = "0.4.47"
 
 # Dev / test dependencies
 tower            = { version = "0.5.3", features = ["util"] }
