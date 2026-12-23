@@ -23,6 +23,7 @@ mod outdb;
 mod pool;
 mod source;
 mod table;
+mod tls;
 
 pub use cache::{TileCache, TileCacheKey};
 #[cfg(feature = "raster")]

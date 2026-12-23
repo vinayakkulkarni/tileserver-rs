@@ -1,14 +1,14 @@
 //! PostgreSQL connection pool with PostGIS support.
 
-use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, RecyclingMethod, Timeouts};
+use deadpool_postgres::{ManagerConfig, Object, Pool, PoolError, RecyclingMethod, Timeouts};
 use semver::Version;
 use std::path::PathBuf;
 use std::time::Duration;
-use tokio_postgres::NoTls;
 use tokio_postgres::types::Type;
 
 use crate::error::{Result, TileServerError};
 
+use super::tls::{self, SslFiles};
 use super::{MINIMUM_POSTGIS_VERSION, MINIMUM_POSTGRES_VERSION, ST_TILE_ENVELOPE_MARGIN_VERSION};
 
 #[derive(Clone, Debug, Default)]
@@ -32,20 +32,28 @@ pub struct PostgresPool {
 impl PostgresPool {
     /// # Errors
     ///
-    /// [`TileServerError::PostgresError`] for an invalid connection string,
+    /// [`TileServerError::PostgresError`] for an invalid connection string or
+    /// a missing or invalid `ssl_*` file,
     /// [`TileServerError::PostgresPoolError`] when the pool cannot connect,
     /// and [`TileServerError::PostgresVersionError`] when PostgreSQL or
     /// PostGIS is too old.
     pub async fn new(
         connection_string: &str,
         settings: PoolSettings,
-        _ssl_cert: Option<&PathBuf>,
-        _ssl_key: Option<&PathBuf>,
-        _ssl_root_cert: Option<&PathBuf>,
+        ssl_cert: Option<&PathBuf>,
+        ssl_key: Option<&PathBuf>,
+        ssl_root_cert: Option<&PathBuf>,
     ) -> Result<Self> {
-        let pg_config: tokio_postgres::Config = connection_string.parse().map_err(|e| {
-            TileServerError::PostgresError(format!("invalid connection string: {}", e))
-        })?;
+        let (pg_config, ssl_mode) = tls::parse_connection_string(connection_string)?;
+        let ssl_files = SslFiles {
+            cert: ssl_cert.cloned(),
+            key: ssl_key.cloned(),
+            root_cert: ssl_root_cert.cloned(),
+        };
+        let tls_config =
+            tokio::task::spawn_blocking(move || tls::client_config(ssl_mode, &ssl_files))
+                .await
+                .map_err(|e| TileServerError::PostgresError(format!("TLS setup failed: {e}")))??;
 
         let id = pg_config
             .get_dbname()
@@ -56,7 +64,7 @@ impl PostgresPool {
             recycling_method: RecyclingMethod::Fast,
         };
 
-        let mgr = Manager::from_config(pg_config, NoTls, mgr_config);
+        let mgr = tls::manager(pg_config, ssl_mode, tls_config, mgr_config);
 
         let timeouts = Timeouts {
             wait: Some(Duration::from_millis(settings.wait_timeout_ms)),
@@ -82,7 +90,7 @@ impl PostgresPool {
         };
 
         // Get a connection to check versions
-        let conn = result.get().await?;
+        let conn = result.pool.get().await.map_err(startup_error)?;
 
         // Check PostgreSQL version
         let pg_version = Self::get_postgres_version(&conn).await?;
@@ -249,4 +257,15 @@ impl PostgresPool {
             ))
         })
     }
+}
+
+/// The first connection failed: report the full cause, such as the reason a
+/// certificate was refused. [`PostgresPool::get`] keeps the short text, because
+/// HTTP clients see its errors.
+fn startup_error(error: PoolError) -> TileServerError {
+    let cause = match &error {
+        PoolError::Backend(e) => tls::error_chain(e),
+        _ => error.to_string(),
+    };
+    TileServerError::PostgresPoolError(format!("failed to connect: {cause}"))
 }

@@ -168,6 +168,9 @@ jobs:
       - name: Load PostGIS fixtures
         run: .github/scripts/load-postgis-fixtures.sh
 
+      - name: Start PostGIS with TLS
+        run: .github/scripts/start-postgis-tls.sh
+
       # ubuntu-latest ships with ~14GB free on /. The bundled libduckdb-sys +
       # GDAL + mbgl-sys C++ build under cargo --all-features (libduckdb alone
       # produces ~6GB of object files before archiving) exceeds that. Clearing
