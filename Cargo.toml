@@ -90,11 +90,10 @@ cel              = { version = "0.16.1", default-features = false, features = ["
 # MLT support — unblocked May 8 2026 by cql2 0.5.6 (geo 0.31 → 0.33). 0.9.1
 # renamed `TileLayer01` → `TileLayer`; transcode.rs callsites updated.
 #
-# Held at 0.22.x: mlt-core 0.23+ needs `earcut ^0.4.10`, but cql2 0.6.1 uses
-# geo 0.33 with default features, and geo 0.33 pins `earcut = "=0.4.5"`.
-# Cargo cannot pick one earcut for both. The fix is upstream: cql2 must move
-# to geo 0.34 (earcut ^0.4.11). Bump mlt-core as soon as a cql2 release does.
-mlt-core         = { version = "0.22.2" }
+# mlt-core 0.26+ needs geo 0.34 and earcut 0.4.10+. cql2 0.6.1 still uses geo
+# 0.33, and geo 0.33.1 pins `earcut = "=0.4.5"`, so Cargo.lock holds cql2's copy
+# at geo 0.33.0, which has no pin. Remove this note once cql2 moves to geo 0.34.
+mlt-core         = { version = "0.30.0" }
 
 # MBTiles / SQLite
 #
