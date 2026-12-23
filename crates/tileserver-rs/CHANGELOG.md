@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.43.1](https://github.com/vinayakkulkarni/tileserver-rs/compare/v2.43.0...v2.43.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* **deps:** update every dependency to its latest release ([#1783](https://github.com/vinayakkulkarni/tileserver-rs/issues/1783)) ([bc90aba](https://github.com/vinayakkulkarni/tileserver-rs/commit/bc90aba8d5f8e3fbf11c84036d435c1e1bcee69e))
+* **postgres:** connect over TLS and honour sslmode and the ssl_* settings ([#1798](https://github.com/vinayakkulkarni/tileserver-rs/issues/1798)) ([6bae8ca](https://github.com/vinayakkulkarni/tileserver-rs/commit/6bae8ca1803ce036c4371a0b219ac39fcfd847d7)), refs [#1797](https://github.com/vinayakkulkarni/tileserver-rs/issues/1797)
+
 ## [2.43.0](https://github.com/vinayakkulkarni/tileserver-rs/compare/v2.42.0...v2.43.0) (2026-12-08)
 
 
