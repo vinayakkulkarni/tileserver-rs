@@ -3,6 +3,7 @@ export type {
   CityRtt,
   CostEstimate,
   CostField,
+  CostFieldValue,
   CostGroup,
   CostLatency,
   CostLine,

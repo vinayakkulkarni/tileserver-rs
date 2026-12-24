@@ -36,7 +36,7 @@
 
 <template>
   <div class="border-t border-border">
-    <UiScrollArea class="max-h-64">
+    <div class="max-h-64 overflow-y-auto">
       <div class="divide-y divide-border">
         <div
           v-for="overlay in overlays"
@@ -76,7 +76,7 @@
           </button>
         </div>
       </div>
-    </UiScrollArea>
+    </div>
     <div v-if="overlays.length > 1" class="border-t border-border px-3 py-1.5">
       <button
         class="flex w-full items-center justify-center gap-1.5 py-1 text-xs text-muted-foreground transition-colors hover:text-destructive"

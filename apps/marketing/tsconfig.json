@@ -1,3 +1,16 @@
 {
-  "extends": "./.nuxt/tsconfig.json"
+  "extends": "./.nuxt/tsconfig.json",
+  // TypeScript reads .vue files through this mapper. `include` keeps it to our own
+  // files, so components from packages use the types that those packages publish.
+  "contentMappers": [
+    {
+      "package": "@vue/content-mapper",
+      "include": ["app/**/*"],
+      // The mapper does not read Nuxt's `vueCompilerOptions`. This plugin gives
+      // `useRoute()` in a page the params of that page (`typedPages`).
+      "options": {
+        "plugins": ["vue-router/content-mapper/sfc-typed-router"]
+      }
+    }
+  ]
 }

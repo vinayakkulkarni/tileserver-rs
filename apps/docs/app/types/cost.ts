@@ -82,6 +82,9 @@ export type TileWorkloadKey =
   | 'cacheHitPct'
   | 'storageGb';
 
+/** What a number field holds. Vue sets `''` when the user clears the field. */
+export type CostFieldValue = number | '';
+
 /** A numeric input on the calculator form. */
 export interface CostField {
   key: TileWorkloadKey;

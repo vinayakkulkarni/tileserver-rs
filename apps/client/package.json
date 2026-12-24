@@ -18,7 +18,7 @@
     "lint:fix": "oxlint --fix && eslint . --fix",
     "format": "oxfmt --write .",
     "format:check": "oxfmt --check .",
-    "typecheck": "nuxt typecheck",
+    "typecheck": "nuxt prepare && tsc --runExternalCode --noEmit",
     "test": "vitest run"
   },
   "dependencies": {
@@ -64,6 +64,8 @@
     "@types/node": "catalog:default",
     "@types/papaparse": "catalog:client",
     "@types/shpjs": "catalog:client",
+    "@typescript/native": "catalog:default",
+    "@vue/content-mapper": "catalog:default",
     "eslint": "catalog:default",
     "eslint-plugin-better-tailwindcss": "catalog:default",
     "eslint-plugin-oxlint": "catalog:default",
@@ -73,8 +75,7 @@
     "tailwindcss": "catalog:default",
     "typescript": "catalog:default",
     "vite": "catalog:default",
-    "vitest": "catalog:default",
-    "vue-tsc": "catalog:default"
+    "vitest": "catalog:default"
   },
   "engines": {
     "node": ">=26.x"
