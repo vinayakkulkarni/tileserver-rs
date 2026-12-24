@@ -71,6 +71,7 @@ The frontend uses **vue-best-practices**, **nuxt-best-practices**, and **nuxt-se
 - **TanStack AI Vue** - AI chat with `useChat` hook and `stream()` adapter
 - **WebLLM** - Browser-local LLM inference via WebGPU (`@mlc-ai/web-llm`)
 - **motion-v** - Vue animation library for UI transitions
+- **TypeScript 7.1** - `pnpm run typecheck` runs `tsc --runExternalCode` with `@vue/content-mapper` (there is no `vue-tsc`). The `typescript` package stays on TypeScript 6 for ESLint and the Vue compiler: do not bump it to 7 until both support it
 
 ### Infrastructure
 - **pnpm workspaces** (pnpm 12) - Monorepo package management. Packages and catalogs are in `pnpm-workspace.yaml`

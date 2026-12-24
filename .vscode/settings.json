@@ -1,5 +1,4 @@
 {
-  "typescript.tsdk": "node_modules/typescript/lib",
   "oxc.enable": true,
   "oxc.lint.run": "onType",
   "oxc.trace.server": "off",

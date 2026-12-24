@@ -58,9 +58,9 @@ export default {
   // The rule stays on as a tripwire: any NEW fixed arbitrary value (px/rem/%)
   // must be promoted to an @theme token, not merged as-is.
   rules: {
-    // knip can't see CLI-invoked binaries: vue-tsc backs `nuxt typecheck` and
-    // wrangler backs the deploy step (wrangler pages deploy dist) — both real,
-    // neither imported.
+    // knip can't see CLI-invoked binaries or tsconfig entries: @typescript/native
+    // is the `tsc` that runs the type check, @vue/content-mapper is named in each
+    // tsconfig.json, and wrangler backs the deploy step — all real, none imported.
     'dead-code/unused-dependency': 'off',
     // False positive on pnpm catalog + CSS subpath imports. knip flags
     // `@geoql/v-maplibre` as unlisted because apps/client/nuxt.config.ts imports

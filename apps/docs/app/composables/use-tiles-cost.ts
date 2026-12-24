@@ -4,6 +4,7 @@ import { tileRows } from '~/lib/cost/tiles';
 import type {
   CostEstimate,
   CostField,
+  CostFieldValue,
   CostGroup,
   CostRow,
   CostRowGroup,
@@ -34,8 +35,14 @@ const money = new Intl.NumberFormat('en-US', {
 const count = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 });
 
 /** A finite number in `[min, max]`; empty or bad input counts as `min`. */
-function clean(value: number, min = 0, max = Number.POSITIVE_INFINITY): number {
-  return Number.isFinite(value) ? Math.min(Math.max(value, min), max) : min;
+function clean(
+  value: CostFieldValue,
+  min = 0,
+  max = Number.POSITIVE_INFINITY,
+): number {
+  return typeof value === 'number' && Number.isFinite(value)
+    ? Math.min(Math.max(value, min), max)
+    : min;
 }
 
 /** Monthly price of an estimate, or "Contact sales". */
@@ -55,7 +62,7 @@ function formatCount(value: number): string {
 
 /** State and derived rows for the map tiles cost calculator. */
 export function useTilesCost() {
-  const workload = ref<Record<TileWorkloadKey, number>>({
+  const workload = ref<Record<TileWorkloadKey, CostFieldValue>>({
     sessions: 625_000,
     tilesPerSession: 16,
     tileKb: 100,
@@ -64,7 +71,7 @@ export function useTilesCost() {
   });
   const includeFree = ref(false);
   const city = ref('Singapore');
-  const servers = ref(1);
+  const servers = ref<CostFieldValue>(1);
 
   const rows = computed<CostRow[]>(() =>
     tileRows({

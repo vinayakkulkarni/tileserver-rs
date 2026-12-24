@@ -1,22 +1,28 @@
 <script setup lang="ts">
   import { ChevronDown } from '@lucide/vue';
-  import type { CityRtt, CostField, TileWorkloadKey } from '~/types';
+  import type {
+    CityRtt,
+    CostField,
+    CostFieldValue,
+    TileWorkloadKey,
+  } from '~/types';
 
   defineProps<{
     fields: readonly CostField[];
     cities: readonly CityRtt[];
   }>();
 
-  const workload = defineModel<Record<TileWorkloadKey, number>>('workload', {
-    required: true,
-  });
+  const workload = defineModel<Record<TileWorkloadKey, CostFieldValue>>(
+    'workload',
+    { required: true },
+  );
 
   const city = defineModel<string>('city', { required: true });
-  const servers = defineModel<number>('servers', { required: true });
+  const servers = defineModel<CostFieldValue>('servers', { required: true });
   const includeFree = defineModel<boolean>('includeFree', { required: true });
 
   /** Replace one workload field, keeping the others. */
-  function setField(key: TileWorkloadKey, value: number) {
+  function setField(key: TileWorkloadKey, value: CostFieldValue) {
     workload.value = { ...workload.value, [key]: value };
   }
 </script>

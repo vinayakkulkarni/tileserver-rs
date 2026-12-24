@@ -16,7 +16,7 @@
     "postinstall": "nuxt prepare",
     "format": "oxfmt --write .",
     "lint": "oxlint && eslint .",
-    "typecheck": "nuxt typecheck",
+    "typecheck": "nuxt prepare && tsc --runExternalCode --noEmit",
     "lint:fix": "oxlint --fix && eslint . --fix",
     "test": "vitest run"
   },
@@ -47,6 +47,8 @@
     "@tailwindcss/vite": "catalog:default",
     "@types/google.maps": "catalog:default",
     "@types/node": "catalog:default",
+    "@typescript/native": "catalog:default",
+    "@vue/content-mapper": "catalog:default",
     "eslint": "catalog:default",
     "eslint-plugin-better-tailwindcss": "catalog:default",
     "eslint-plugin-oxlint": "catalog:default",
@@ -57,7 +59,6 @@
     "typescript": "catalog:default",
     "vite": "catalog:default",
     "vitest": "catalog:default",
-    "vue-tsc": "catalog:default",
     "wrangler": "catalog:marketing"
   },
   "engines": {

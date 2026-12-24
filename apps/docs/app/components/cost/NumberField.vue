@@ -1,4 +1,6 @@
 <script setup lang="ts">
+  import type { CostFieldValue } from '~/types';
+
   withDefaults(
     defineProps<{
       label: string;
@@ -9,7 +11,7 @@
     { min: 0, max: undefined },
   );
 
-  const value = defineModel<number>({ required: true });
+  const value = defineModel<CostFieldValue>({ required: true });
 </script>
 
 <template>
