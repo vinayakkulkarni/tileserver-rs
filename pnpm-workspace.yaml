@@ -103,7 +103,7 @@ catalogs:
     # Held at 6.0.3: TypeScript 7.x ships no JS compiler API, so vue-tsc and
     # typescript-eslint cannot run on it. Revisit when vue-tsc lands TS 7
     # support (https://github.com/vuejs/language-tools/releases).
-    typescript: ^6.0.3
+    typescript: ^7.1.2
     vite: ^8.4.5
     vitest: ^5.1.2
     # Exact pin: a caret on a prerelease lets pnpm resolve a second Vue copy.
