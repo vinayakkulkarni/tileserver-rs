@@ -53,6 +53,7 @@ checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
  "const-random",
+ "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -3828,9 +3829,9 @@ dependencies = [
 
 [[package]]
 name = "mlt-core"
-version = "0.30.0"
+version = "0.30.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "057d0dc238fab3f91073e76c245713259348754f87be7d68d42586e6b026e15b"
+checksum = "f2321088981b2ee15fb6ff6de3d4e8baf7632e256a60c4e7c44074c2fecb3910"
 dependencies = [
  "bitvec",
  "bytemuck",
@@ -6807,7 +6808,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
