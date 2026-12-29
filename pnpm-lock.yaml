@@ -218,8 +218,8 @@ catalogs:
       specifier: 1.0.0-rc.1.10
       version: 1.0.0-rc.1.10
     '@tanstack/vue-query':
-      specifier: ^5.108.9
-      version: 5.108.9
+      specifier: ^5.108.10
+      version: 5.108.10
     '@tmcw/togeojson':
       specifier: ^7.1.4
       version: 7.1.4
@@ -459,13 +459,13 @@ importers:
         version: 1.5.0(@opentelemetry/api@1.9.1)(@tanstack/ai@1.16.0(@opentelemetry/api@1.9.1)(zod@4.6.7))(vue@3.6.0-rc.20(typescript@6.0.3))(zod@4.6.7)
       '@tanstack/query-db-collection':
         specifier: catalog:client
-        version: 1.5.5(@tanstack/db@1.0.0-rc.1.10(typescript@6.0.3))(@tanstack/query-core@5.108.9)(typescript@6.0.3)
+        version: 1.5.5(@tanstack/db@1.0.0-rc.1.10(typescript@6.0.3))(@tanstack/query-core@5.108.10)(typescript@6.0.3)
       '@tanstack/vue-db':
         specifier: catalog:client
         version: 1.0.0-rc.1.10(typescript@6.0.3)(vue@3.6.0-rc.20(typescript@6.0.3))
       '@tanstack/vue-query':
         specifier: catalog:client
-        version: 5.108.9(vue@3.6.0-rc.20(typescript@6.0.3))
+        version: 5.108.10(vue@3.6.0-rc.20(typescript@6.0.3))
       '@tmcw/togeojson':
         specifier: catalog:client
         version: 7.1.4
@@ -3303,8 +3303,8 @@ packages:
     resolution: {integrity: sha512-+YeHKWX5Zd1Irga2smwAolGtzOcf8VVYhM2QI5XEA5TN58iKKufTjhvrbTCEgLLglR1ynHMGVT/l4m5PkwOdaw==}
     engines: {node: '>=20'}
 
-  '@tanstack/query-core@5.108.9':
-    resolution: {integrity: sha512-ymbA7PTXmWQPAxCnw6FyOzsQuUQih6RbA0SE3hUIVitjIbgR0uni2RBg/hmCs5TiPJlQTidtDfwK6DRUrb7zRw==}
+  '@tanstack/query-core@5.108.10':
+    resolution: {integrity: sha512-/zvNRtTcdAwooC1zwUYbKBGS+/hEb2cBDqYK7fNjVIa4MiNlURN6LL4Eagb3ZQexJoIGcgSq8j2rW4SyFMFGEg==}
 
   '@tanstack/query-db-collection@1.5.5':
     resolution: {integrity: sha512-JzJrJbBPP9zUtfAQncGZcE1bsvn1BnBoqJ+MQ5TPU70WudJ69X/wr0DQXhkA2fcIY7XHagaCxN5FjCdf7E3yTA==}
@@ -3327,8 +3327,8 @@ packages:
     peerDependencies:
       vue: 3.6.0-rc.20
 
-  '@tanstack/vue-query@5.108.9':
-    resolution: {integrity: sha512-6waIEFRcj09qv88CiU0W2HVI+w2YVxDxFnHDi4Hamaep40AWFvZj+/7/33TITBhZVpqscdfhK3KlllIoKetm+w==}
+  '@tanstack/vue-query@5.108.10':
+    resolution: {integrity: sha512-QoURWI3/X9bmPoROpIT8eoGxKUG4CanUA9jWynSnqmXirGkwfH2I476+RFKBxvTv41DDxNFWnr+Zc2Be1L7cQg==}
     peerDependencies:
       '@vue/composition-api': ^1.1.2
       vue: 3.6.0-rc.20
@@ -10541,13 +10541,13 @@ snapshots:
 
   '@tanstack/pacer-lite@0.3.0': {}
 
-  '@tanstack/query-core@5.108.9': {}
+  '@tanstack/query-core@5.108.10': {}
 
-  '@tanstack/query-db-collection@1.5.5(@tanstack/db@1.0.0-rc.1.10(typescript@6.0.3))(@tanstack/query-core@5.108.9)(typescript@6.0.3)':
+  '@tanstack/query-db-collection@1.5.5(@tanstack/db@1.0.0-rc.1.10(typescript@6.0.3))(@tanstack/query-core@5.108.10)(typescript@6.0.3)':
     dependencies:
       '@standard-schema/spec': 1.1.0
       '@tanstack/db': 1.0.0-rc.1.10(typescript@6.0.3)
-      '@tanstack/query-core': 5.108.9
+      '@tanstack/query-core': 5.108.10
     optionalDependencies:
       typescript: 6.0.3
 
@@ -10562,10 +10562,10 @@ snapshots:
     transitivePeerDependencies:
       - typescript
 
-  '@tanstack/vue-query@5.108.9(vue@3.6.0-rc.20(typescript@6.0.3))':
+  '@tanstack/vue-query@5.108.10(vue@3.6.0-rc.20(typescript@6.0.3))':
     dependencies:
       '@tanstack/match-sorter-utils': 9.2.6
-      '@tanstack/query-core': 5.108.9
+      '@tanstack/query-core': 5.108.10
       '@vue/devtools-api': 6.6.4
       vue: 3.6.0-rc.20(typescript@6.0.3)
       vue-demi: 0.14.10(vue@3.6.0-rc.20(typescript@6.0.3))
