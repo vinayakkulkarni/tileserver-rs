@@ -94,7 +94,7 @@ catalogs:
     nuxt: ^4.7.1
     oxfmt: ^0.84.0
     oxlint: ^1.99.0
-    reka-ui: ^2.12.0
+    reka-ui: ^2.13.0
     shadcn-nuxt: ^2.9.0
     tailwind-merge: ^3.7.3
     tailwindcss: ^4.3.5
